@@ -4,18 +4,18 @@
 // ============================================================================
 
 export const CFG = {
-  VERSION: '1.0.0',
+  VERSION: '1.5.0',
   SAVE_KEY: 'catapult_siege_save',
-  SAVE_VERSION: 3,
+  SAVE_VERSION: 4,
   LANG_DEFAULT: 'ru',
 
   // ---------------------------------------------------------------- RENDER ---
   render: {
     maxPixelRatio: 2.0,
     qualitySteps: [
-      { name: 'high', pixelRatio: 1.0, shadows: true,  grass: 900, debrisMax: 140, particles: 1.0, fog: true,  outline: true  },
-      { name: 'med',  pixelRatio: 0.85, shadows: false, grass: 420, debrisMax: 90,  particles: 0.7, fog: true,  outline: true  },
-      { name: 'low',  pixelRatio: 0.7,  shadows: false, grass: 0,   debrisMax: 45,  particles: 0.4, fog: false, outline: false },
+      { name: 'high', pixelRatio: 1.0, shadows: true,  shadowMap: 2048, grass: 900, debrisMax: 140, particles: 1.0, fog: true,  outline: true,  bloom: 1.0, fxaa: true  },
+      { name: 'med',  pixelRatio: 0.85, shadows: true, shadowMap: 1024, grass: 420, debrisMax: 90,  particles: 0.7, fog: true,  outline: true,  bloom: 0.6, fxaa: true  },
+      { name: 'low',  pixelRatio: 0.7,  shadows: false, shadowMap: 0,   grass: 0,   debrisMax: 45,  particles: 0.4, fog: false, outline: false, bloom: 0.0, fxaa: false },
     ],
     qualityStart: 1,                    // index into qualitySteps
     downgradeFrameMs: 20,               // avg frame above this => step down
@@ -25,6 +25,18 @@ export const CFG = {
     fovBase: 55,
     fovFlight: 62,
     fpsReportEvery: 60,
+    toneExposure: 1.0,                  // ACES exposure (renderer.toneMappingExposure)
+  },
+
+  // ------------------------------------------------------- POST-PROCESSING ---
+  post: {
+    bloomStrength: 0.55,     // scaled per quality step (render.qualitySteps[i].bloom)
+    bloomRadius: 0.55,
+    bloomThreshold: 0.82,    // only fire/explosions/sun disc glow
+    vignette: 0.34,          // edge darkening 0..1
+    saturation: 1.07,
+    contrast: 1.05,
+    flashDecay: 6.0,         // hit/damage screen-flash decay speed (1/s)
   },
 
   // --------------------------------------------------------------- PHYSICS ---
@@ -65,6 +77,9 @@ export const CFG = {
     predictPoints: 26,
     predictDt: 0.055,
     predictVisiblePoints: 13,
+    fuseDt: 0.03,              // integrator step after contact while the fuse burns
+    bounceMax: 1,
+    bounceShowSec: 1.4,        // how long the ghost bounce arc is integrated
     ghostTrailLife: 12,
     slowmo: { scale: 0.22, duration: 0.65, hitstop: 0.07 },
     muzzleOffset: { x: 0, y: 2.55, z: 0 },   // relative to trebuchet root
@@ -76,7 +91,11 @@ export const CFG = {
     elDegPerPx: 0.22,
     powerPerPx: 1 / 150,       // drag distance (px) that maps to full power delta
     deadZonePx: 6,
-    cancelZonePx: 92,          // radius of the bottom-left cancel zone
+    cancelZonePx: 92,          // radius of the cancel zone (left end of power strip)
+    powerStrip: { min: 0.30, max: 1.0 },
+    fineMul: 0.25,             // two-finger / Shift sensitivity multiplier
+    bounceShow: ['stone', 'granite'],
+    tofLabel: true,
     smoothing: 0.35,           // exponential smoothing of aim values
     timeFreezeOnAim: true,     // Decision D6: world pauses while aiming
     fireButton: true,
@@ -90,10 +109,10 @@ export const CFG = {
     orbitMinAz: -155,
     orbitMaxAz: 155,
     distMin: 9,
-    distMax: 92,
+    distMax: 70,
     distDefault: 26,
     targetDefault: [0, 3, 0],
-    panRangeZ: 42,
+    panRangeZ: 26,
     lerpPos: 0.16,
     lerpLook: 0.20,
     shakeDecay: 6.5,
@@ -186,7 +205,8 @@ export const CFG = {
     ids: ['stone', 'wood', 'metal', 'rope', 'pitch', 'coins', 'blueprints', 'supply'],
     ru: { stone:'Камень', wood:'Дерево', metal:'Металл', rope:'Верёвка', pitch:'Смола', coins:'Монеты', blueprints:'Чертежи', supply:'Снабжение' },
     en: { stone:'Stone', wood:'Wood', metal:'Metal', rope:'Rope', pitch:'Pitch', coins:'Coins', blueprints:'Blueprints', supply:'Supply' },
-    icon: { stone:'🪨', wood:'🪵', metal:'⚙️', rope:'🪢', pitch:'🔥', coins:'🪙', blueprints:'📜', supply:'📦' },
+    // inline SVG (not emoji): emoji turn into □ tofu on devices without an emoji font
+    icon: { stone: icon('stone'), wood: icon('wood'), metal: icon('metal'), rope: icon('rope'), pitch: icon('pitch'), coins: icon('coins'), blueprints: icon('blueprints'), supply: icon('supply') },
     start: { stone: 120, wood: 90, metal: 40, rope: 35, pitch: 12, coins: 260, blueprints: 2, supply: 0 },
     caps:  { stone: 4000, wood: 4000, metal: 2500, rope: 2000, pitch: 1200, coins: 999999, blueprints: 999 },
   },
@@ -229,16 +249,16 @@ export const CFG = {
   // --------------------------------------------------------------- TECHTREE ---
   tech: {
     branches: {
-      mechanics:  { ru:'Механика',  en:'Mechanics',  icon:'⚖️', color:'#c98a3a', levels:8 },
-      ballistics: { ru:'Точность',  en:'Ballistics', icon:'🎯', color:'#4a8fb5', levels:8 },
-      durability: { ru:'Прочность', en:'Durability', icon:'🛠️', color:'#7a8b52', levels:7 },
-      ordnance:   { ru:'Боеприпасы',en:'Ordnance',   icon:'💥', color:'#b3372c', levels:10 },
-      crew:       { ru:'Расчёт',    en:'Crew',       icon:'👥', color:'#8a6ab3', levels:8 },
+      mechanics:  { ru:'Механика',  en:'Mechanics',  icon: icon('scale'), color:'#c98a3a', levels:8 },
+      ballistics: { ru:'Точность',  en:'Ballistics', icon: icon('target'), color:'#4a8fb5', levels:8 },
+      durability: { ru:'Прочность', en:'Durability', icon: icon('shield'), color:'#7a8b52', levels:7 },
+      ordnance:   { ru:'Боеприпасы',en:'Ordnance',   icon: icon('burst'), color:'#b3372c', levels:10 },
+      crew:       { ru:'Расчёт',    en:'Crew',       icon: icon('crew'), color:'#8a6ab3', levels:8 },
     },
     // per-level cost formula: coins = base*lvl^1.35, blueprints = floor(lvl/3)
     costBase: { mechanics: 95, ballistics: 110, durability: 85, ordnance: 130, crew: 120 },
     costRes:  { mechanics:{metal:14}, ballistics:{rope:12}, durability:{wood:18}, ordnance:{stone:40}, crew:{pitch:6} },
-    rankRequiredPerLevel: [0,0,1,1,2,2,3,3,4,5],
+    rankRequiredPerLevel: [0,0,0,0,0,0,1,1,2,2],   // early branch levels are coin-gated only
     effects: {
       mechanics:  { perLevel:{ power:0.105 }, nodes:{ 3:'cockAuto', 5:'doubleCock', 8:'overdrive' } },
       ballistics: { perLevel:{ spread:-0.085 }, nodes:{ 2:'windComp', 4:'scopeZoom', 6:'ricochetPredict', 8:'ghostMaster' } },
@@ -277,6 +297,8 @@ export const CFG = {
     xpPerChapter: 34,
     perfectShotBonus: { radius: 1.6, xp: 45, coins: 30 },
     rankSGates: { accuracy: 0.7, noCivilians: true, noFrameLoss: true },
+    garrisonShares: { archer: 0.45, spear: 0.35, engineer: 0.20 },
+    defendArcherBonus: 0.10,
     distMin: 46,
     distMax: 96,
     windMax: [3, 6, 9, 12, 14],
@@ -299,8 +321,8 @@ export const CFG = {
   ranks: {
     list: ['Рекрут','Орудийный ученик','Наводчик','Мастер осады','Осадный маршал','Гранд-канонир'],
     listEn: ['Recruit','Apprentice','Gunner','Siege Master','Siege Marshal','Grand Cannonier'],
-    levelsPerRank: 10,
-    xpPerLevel: (lvl) => 220 + lvl * 145,
+    levelsPerRank: 6,
+    xpPerLevel: (lvl) => 180 + lvl * 120,
     rewardPerRankUp: { coins: 400, blueprints: 2 },
   },
 
@@ -315,6 +337,28 @@ export const CFG = {
     soldierHp: 34,
     defendWaveInterval: 22,
     panicDuration: 4,
+    // ---- 1.4.0: garrison roles (PLAN_UNITS_AND_FORTS.md §2/§7)
+    roles: {
+      archer:    { hp: 26, bounty: 3,  speed: 1.5 },
+      spear:     { hp: 40, bounty: 4,  speed: 1.8 },
+      engineer:  { hp: 30, bounty: 5,  speed: 2.0 },
+      crew:      { hp: 30, bounty: 3,  speed: 2.0 },
+      commander: { hp: 90, bounty: 25, speed: 1.2 },
+    },
+    unitRadius: 1.2,           // proxy-collision catch radius (a shell ploughing the walkway kills)
+    pierceMax: { anchor: 3, granite: 1, stone: 1, truestone: 1 },
+    crushRadius: 0.8,          // crushing by a collapsing block
+    corpseSinkSec: 2.5,
+    corpseCap: 12,
+    archer: {
+      readySec: 1.2, drawSec: 0.8, cooldown: [5.5, 9.0],
+      spreadDebuff: 0.08, debuffSec: 6, debuffCap: 0.25,
+    },
+    morale: {
+      killWeight: 0.7, commanderLoss: 0.3, bannerLoss: 0.15,
+      routAt: 0.35, routShare: 0.6,
+      commanderAuraFloor: 0.5, engineerAuraMul: 1.25,
+    },
   },
 
   // ---------------------------------------------------------------- CAMP/IDLE ---
@@ -369,6 +413,32 @@ export const CFG = {
     enabled: false,   // wired but disabled in this build (Decision D14: needs server validation)
     adsEnabled: false,
     rewardedPerDay: { precise_measure: 3, double_loot: 5, instant_repair: 4, reroll: 3 },
+  },
+
+  // ------------------------------------------------------------- WORLD/SKY ---
+  world: {
+    skies: {
+      dawn:    { top: 0x6f86b8, mid: 0xd9a8a0, bot: 0xf2c9a0, sun: 0xffd9b0, sunInt: 0.95, sunEl: 8,  stars: 0,    clouds: 0.25, aurora: 0,   haze: 0.35, fog: 0xd8b8a8, fogNear: 60, fogFar: 300 },
+      noon:    { top: 0x3f7ec4, mid: 0x9cc4e0, bot: 0xd8e4e8, sun: 0xfff4d0, sunInt: 1.35, sunEl: 62, stars: 0,    clouds: 0.18, aurora: 0,   haze: 0.10, fog: 0xc4d4dc, fogNear: 90, fogFar: 340 },
+      sunset:  { top: 0x5b8fc4, mid: 0xa9c6dd, bot: 0xe8c9a0, sun: 0xffd9a0, sunInt: 1.18, sunEl: 14, stars: 0,    clouds: 0.22, aurora: 0,   haze: 0.30, fog: 0xc9d6e2, fogNear: 90, fogFar: 340 },
+      dusk:    { top: 0x33427a, mid: 0x8a6a8a, bot: 0xe09a6a, sun: 0xffa468, sunInt: 0.85,  sunEl: 3,  stars: 0.35, clouds: 0.30, aurora: 0,   haze: 0.45, fog: 0x7a6a82, fogNear: 50, fogFar: 260 },
+      night:   { top: 0x101a33, mid: 0x2a3a58, bot: 0x4a5c78, sun: 0xcfdcef, sunInt: 0.62, sunEl: 38, stars: 1,    clouds: 0.12, aurora: 0,   haze: 0.15, fog: 0x2c3c50, fogNear: 40, fogFar: 220 },
+      aurora:  { top: 0x0c1a2e, mid: 0x1c4048, bot: 0x38606a, sun: 0xd8e8f4, sunInt: 0.58,  sunEl: 30, stars: 1,    clouds: 0.08, aurora: 1,   haze: 0.10, fog: 0x24383f, fogNear: 40, fogFar: 220 },
+      storm:   { top: 0x4a5560, mid: 0x6a747e, bot: 0x8a9298, sun: 0xb0b8c0, sunInt: 0.5,  sunEl: 40, stars: 0,    clouds: 0.85, aurora: 0,   haze: 0.60, fog: 0x7a848c, fogNear: 30, fogFar: 180 },
+      mist:    { top: 0x9aa8b0, mid: 0xb4bcc2, bot: 0xcfd4d6, sun: 0xd8d2c4, sunInt: 0.5,  sunEl: 30, stars: 0,    clouds: 0.5,  aurora: 0,   haze: 0.8,  fog: 0xb9bfc4, fogNear: 14, fogFar: 105 },
+      heat:    { top: 0x7ab0d4, mid: 0xd4c8a0, bot: 0xf0e0b0, sun: 0xfff0c0, sunInt: 1.5,  sunEl: 70, stars: 0,    clouds: 0.06, aurora: 0,   haze: 0.55, fog: 0xe0d4b4, fogNear: 70, fogFar: 300 },
+      ash:     { top: 0x332826, mid: 0x584038, bot: 0x7a5844, sun: 0xff8a55, sunInt: 0.72,  sunEl: 20, stars: 0.15, clouds: 0.6,  aurora: 0,   haze: 0.7,  fog: 0x58463c, fogNear: 35, fogFar: 200 },
+    },
+    biomes: {
+      meadow:  { terrain: { amp: 3.2, rough: 1.8, flat: 32, water: false }, tint: 0x7a8a4f, rock: 0x8b8378, trees: 'pine',   nTrees: 0.07, skies: ['noon', 'sunset', 'dawn'],  backdrop: 'mountains' },
+      river:   { terrain: { amp: 2.4, rough: 1.6, flat: 34, water: true  }, tint: 0x6f8a52, rock: 0x8b8378, trees: 'birch',  nTrees: 0.09, skies: ['dawn', 'sunset', 'noon'], backdrop: 'treeline' },
+      mountain:{ terrain: { amp: 9.5, rough: 3.4, flat: 24, water: false }, tint: 0x7d7461, rock: 0x8b8378, trees: 'pine',   nTrees: 0.05, skies: ['noon', 'dusk', 'mist'],  backdrop: 'mountains' },
+      winter:  { terrain: { amp: 3.4, rough: 1.9, flat: 32, water: false }, tint: 0xcfd8e0, rock: 0x8a8f96, trees: 'pine',   nTrees: 0.09, skies: ['night', 'aurora', 'dawn'], backdrop: 'mountains', snow: true },
+      coast:   { terrain: { amp: 3.0, rough: 1.4, flat: 30, water: true  }, tint: 0x9a9463, rock: 0x8b8378, trees: 'pine',   nTrees: 0.05, skies: ['sunset', 'noon', 'dusk'], backdrop: 'mountains' },
+      desert:  { terrain: { amp: 2.6, rough: 0.9, flat: 36, water: false }, tint: 0xd4b878, rock: 0xb09878, trees: 'palm',   nTrees: 0.03, skies: ['heat', 'sunset', 'dusk'], backdrop: 'dunes' },
+      autumn:  { terrain: { amp: 3.0, rough: 1.7, flat: 32, water: false }, tint: 0x8a7a3f, rock: 0x8b8378, trees: 'birchA', nTrees: 0.10, skies: ['dawn', 'sunset', 'mist'], backdrop: 'treeline' },
+      volcano: { terrain: { amp: 5.5, rough: 3.0, flat: 26, water: false }, tint: 0x4a4038, rock: 0x3a3230, trees: 'dead',   nTrees: 0.04, skies: ['ash', 'dusk', 'night'],  backdrop: 'volcanoes' },
+    },
   },
 
   // ------------------------------------------------------------------- DEV ---

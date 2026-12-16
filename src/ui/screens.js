@@ -16,7 +16,7 @@ import {
 } from '../systems/progression.js';
 import {
   roster, activeCrew, maxSlots, hire, toggleActive, trainCrew, restCrew, feedCrew, roleName,
-  roleDef, skillName, xpForLevel, crewMods, restAll,
+  roleDef, skillName, xpForLevel, crewMods, restAll, trainCost,
 } from '../systems/crew.js';
 import {
   campRate, campCap, campUpgradeCost, upgradeBuilding, collectBuilding, collectAll, tickCamp,
@@ -42,7 +42,12 @@ export class UI {
     const builder = BUILDERS[name];
     if (!builder) return;
     const node = builder.call(this, params);
-    if (node) { node.style.pointerEvents = 'auto'; this.layer.appendChild(node); }
+    if (node) {
+      // see-through screens (main menu) stay click-through so the player can
+      // orbit the camp scene behind them; interactive parts opt back in via CSS
+      node.style.pointerEvents = node.classList.contains('see-through') ? 'none' : 'auto';
+      this.layer.appendChild(node);
+    }
     if (name && name !== 'none') this.game.onScreen && this.game.onScreen(name);
   }
 
@@ -98,17 +103,24 @@ BUILDERS.menu = function () {
   const next = game.nextCampaignMission();
   const bottom = el('div', { class: 'menu-bottom' });
   bottom.append(
-    mb('⚔️', t('menu_continue'), next ? `${chapterName(next.chapter, s.lang)} · ${next.title}` : t('menu_campaign'), () => this.show('briefing', { mission: next || generateMission(1, 0) }), 'primary wide'),
+    mb(icon('flag'), t('menu_continue'), next ? `${chapterName(next.chapter, s.lang)} · ${next.title}` : t('menu_campaign'), () => this.show('briefing', { mission: next || generateMission(1, 0) }), 'primary wide'),
     el('div', { class: 'menu-grid' }, [
-      mb('🗺️', t('menu_campaign'), `${S().lang === 'en' ? 'Missions' : 'Миссии'}: ${Object.keys(s.progress.bestRank).length}/40`, () => this.show('contracts')),
-      mb('📅', t('menu_daily'), s.progress.daily.done ? '✓' : '!', () => this.show('briefing', { mission: dailyContract() })),
-      mb('🎯', t('menu_trial'), `${s.progress.daily.trials || 0}/3`, () => this.show('briefing', { mission: trialMission() })),
-      mb('🏹', t('menu_training'), '∞', () => this.show('briefing', { mission: trainingMission() })),
-      mb('📐', t('menu_workshop'), `${S().lang === 'en' ? 'Nodes' : 'Узлы'}: ${countOwnedTech()}/${TECH_NODE_COUNT}`, () => this.show('workshop')),
-      mb('👥', t('menu_crew'), `${S().lang === 'en' ? 'On duty' : 'В строю'}: ${activeCrew().length}/${maxSlots()}`, () => this.show('crew')),
-      mb('💣', t('menu_ammo'), unlockedAmmo().length + '/' + CFG.ammoOrder.length, () => this.show('ammo')),
-      mb('🏕️', t('menu_camp'), pendingCamp() > 0 ? `+${fmt(pendingCamp())}` : '', () => this.show('camp')),
-      mb('⚙️', t('menu_settings'), '', () => this.show('settings')),
+      mb(icon('map'), t('menu_campaign'), `${S().lang === 'en' ? 'Missions' : 'Миссии'}: ${Object.keys(s.progress.bestRank).length}/40`, () => this.show('contracts')),
+      mb(icon('calendar'), t('menu_daily'), s.progress.daily.done ? '✓' : ((s.progress.daily.loginStreak || 1) > 1 ? `${icon('flame')}${s.progress.daily.loginStreak}` : '!'), () => {
+        if (S().progress.daily.done) { Audio.uiError(); toast(t('daily_done'), '', 2400); return; }
+        this.show('briefing', { mission: dailyContract() });
+      }),
+      mb(icon('target'), t('menu_trial'), `${s.progress.daily.trials || 0}/3`, () => {
+        if ((S().progress.daily.trials || 0) >= 3) { Audio.uiError(); toast(t('trial_limit'), 'bad', 2400); return; }
+        this.show('briefing', { mission: trialMission() });
+      }),
+      mb(icon('bow'), t('menu_training'), '∞', () => this.show('briefing', { mission: trainingMission() })),
+      mb(icon('compass'), t('menu_workshop'), `${S().lang === 'en' ? 'Nodes' : 'Узлы'}: ${countOwnedTech()}/${TECH_NODE_COUNT}`, () => this.show('workshop')),
+      mb(icon('crew'), t('menu_crew'), `${S().lang === 'en' ? 'On duty' : 'В строю'}: ${activeCrew().length}/${maxSlots()}`, () => this.show('crew')),
+      mb(icon('bomb'), t('menu_ammo'), unlockedAmmo().length + '/' + CFG.ammoOrder.length, () => this.show('ammo')),
+      mb(icon('tent'), t('menu_camp'), pendingCamp() > 0 ? `+${fmt(pendingCamp())}` : '', () => this.show('camp')),
+      mb(icon('metal'), t('menu_settings'), '', () => this.show('settings')),
+      mb(icon('door'), t('menu_exit'), '', () => this.game.exitApp()),
     ])
   );
 
@@ -126,7 +138,7 @@ function countOwnedTech() {
 function pendingCamp() {
   const s = S();
   let n = 0;
-  for (const k in s.camp.buildings) n += s.camp.buildings[k].stored || 0;
+  for (const k in s.camp.buildings) n += Math.floor(s.camp.buildings[k].stored || 0);
   return n;
 }
 
@@ -136,21 +148,27 @@ BUILDERS.contracts = function () {
   const list = campaignList();
   const body = el('div', { class: 'screen-body' });
   body.appendChild(this.resBar());
+  // the first unlocked, unfinished contract is the player's next step — light it up
+  let nextId = null;
+  for (const ch of list) { if (!nextId) { const m = ch.missions.find((x) => x.unlocked && !x.done); if (m) nextId = m.id; } }
   for (const ch of list) {
     const wrap = el('div', { class: 'chap' });
     const done = ch.missions.filter((m) => m.done).length;
+    const prog = el('div', { class: 'bar thin chap-bar' }, [el('i', { style: { width: pct(done / ch.missions.length) + '%' } })]);
     wrap.appendChild(el('div', { class: 'chap-head' }, [
       el('span', { class: 'n', text: `${ch.chapter}. ${ch.name}` }),
       el('span', { class: 'muted small', text: `${done}/${ch.missions.length}` }),
-      ch.unlocked ? null : el('span', { class: 'tag bad', text: '🔒' }),
+      ch.unlocked ? null : el('span', { class: 'tag bad', html: icon('lock') }),
     ]));
+    wrap.appendChild(prog);
     const grid = el('div', { class: 'mgrid' });
     for (const m of ch.missions) {
       const kindShort = { DEMOLISH: 'СНОС', SNIPER: 'ТОЧН', SIEGE: 'ПРОЛОМ', SABOTAGE: 'ДИВЕРС', DEFEND: 'ОБОРОНА', ECONOMY: 'ЭКОНОМ', BOSS: 'БОСС' }[m.kind];
       const tile = el('button', {
-        class: 'mission-tile' + (m.unlocked ? '' : ' locked') + (m.done ? ' done' : '') + (m.isBoss ? ' boss' : ''),
-        html: `<span class="k">${kindShort}</span><b>${m.index + 1}</b>${m.rank ? `<span class="rk">${m.rank}</span>` : ''}`,
-        onclick: () => { if (!m.unlocked) { Audio.uiError(); return; } Audio.uiTap(); this.show('briefing', { mission: m }); },
+        class: 'mission-tile' + (m.unlocked ? '' : ' locked') + (m.done ? ' done' : '') + (m.isBoss ? ' boss' : '') + (m.id === nextId ? ' next' : ''),
+        title: m.title,
+        html: `<span class="k">${kindShort}</span><b>${m.index + 1}</b>${m.rank ? `<span class="rk rk-${m.rank}">${m.rank}</span>` : (m.unlocked ? '' : `<span class="lk">${icon('lock')}</span>`)}`,
+        onclick: () => { if (!m.unlocked) { Audio.uiError(); toast(t('mission_locked'), 'bad', 2200); return; } Audio.uiTap(); this.show('briefing', { mission: m }); },
       });
       grid.appendChild(tile);
     }
@@ -164,6 +182,9 @@ BUILDERS.contracts = function () {
 BUILDERS.briefing = function ({ mission }) {
   const s = S();
   if (!mission) { this.show('menu'); return null; }
+  // daily/trial are limited per day — block re-entry via «Retry» on the results
+  if (mission.isDaily && s.progress.daily.done) { Audio.uiError(); toast(t('daily_done'), '', 2400); this.show('menu'); return null; }
+  if (mission.isTrial && (s.progress.daily.trials || 0) >= 3) { Audio.uiError(); toast(t('trial_limit'), 'bad', 2400); this.show('menu'); return null; }
   const game = this.game;
   const loadout = mission._loadout || { supply: mission.supply, ammo: {} };
   mission._loadout = loadout;
@@ -196,6 +217,7 @@ BUILDERS.briefing = function ({ mission }) {
     [t('brief_distance'), `${mission.dist} м`],
     [t('brief_wind'), `${mission.windPreview} м/с`],
     [t('brief_garrison'), `${mission.garrison}`],
+    mission.garrisonSpec ? [t('brief_garrison_comp'), `🏹×${mission.garrisonSpec.archer} 🗡×${mission.garrisonSpec.spear} 🛠×${mission.garrisonSpec.engineer} ⚙×${mission.garrisonSpec.crew}`] : null,
     [t('brief_modifier'), `${mission.mod.ru} ×${mission.mod.reward.toFixed(2)}`],
     [t('brief_supply'), `${mission.supply} 📦`],
   ];
@@ -263,7 +285,7 @@ BUILDERS.briefing = function ({ mission }) {
             },
           }),
           el('button', {
-            class: 'btn small primary grow', text: mission.training ? '+' : `+ ${Object.entries(cost).map(([k, v]) => RES.icon[k] + v).join(' ')}`,
+            class: 'btn small primary grow', html: mission.training ? '+' : `+ ${Object.entries(cost).map(([k, v]) => RES.icon[k] + v).join(' ')}`,
             onclick: () => {
               if (!owned) { Audio.uiError(); toast(t('locked'), 'bad'); return; }
               const leftNow = mission.supply - Object.entries(loadout.ammo).reduce((s2, [k, v]) => s2 + v * CFG.missions.shotCostSupply * (CFG.ammo[k].wear || 1) * 0.85, 0);
@@ -300,6 +322,7 @@ BUILDERS.results = function ({ report, mission, failed }) {
   const s = S();
   const body = el('div', { class: 'screen-body' });
   const rank = failed ? 'D' : (mission.training ? '✔' : report.rank);
+  if (!failed) spawnConfetti(this.layer);
 
   body.appendChild(el('div', { class: 'center' }, [
     el('div', { class: 'rank-badge ' + rank, text: rank }),
@@ -319,6 +342,8 @@ BUILDERS.results = function ({ report, mission, failed }) {
     [`${t('res_loot')} · блоки`, `${report.blocksDestroyed}`],
   ];
   if (report.perfectShots) lines.push([t('hint_perfect'), `×${report.perfectShots}`]);
+  if (report.bestStreak >= 2) lines.push([`🔥 ${t('res_streak')}`, `×${report.bestStreak}`]);
+  if (report.garrisonTotal && report.garrisonKilled) lines.push([`🗡 ${t('res_garrison_killed')}`, `${report.garrisonKilled}/${report.garrisonTotal}`]);
   if (report.repairs) lines.push([t('hud_repair'), `×${report.repairs}`]);
   if (report.civilianDestroyed) lines.push([t('res_penalty'), `−${report.civilianDestroyed * CFG.blocks.civilianPenaltyCoins} 🪙`]);
   for (const [k, v] of lines) card.appendChild(el('div', { class: 'stat-line', html: `<span class="muted">${k}</span><b class="v">${v}</b>` }));
@@ -329,14 +354,32 @@ BUILDERS.results = function ({ report, mission, failed }) {
   loot.appendChild(el('h2', { text: t('res_reward') }));
   loot.appendChild(el('div', { class: 'row wrap', style: { gap: '6px' } },
     Object.entries(report.loot).filter(([, v]) => v > 0).map(([k, v]) => el('span', { class: 'res', html: `<span class="ic">${RES.icon[k] || ''}</span>${fmt(v)}` }))));
-  loot.appendChild(el('div', { class: 'stat-line', style: { marginTop: '8px' }, html: `<span class="muted">${t('res_xp')}</span><b class="v">+${report.xp}</b>` }));
+  // headline coin payout with a juicy count-up (the "one more mission" dopamine)
+  const coinLine = el('div', { class: 'stat-line payout', html: `<span class="muted">${t('res_coins_payout')}</span><b class="v">+0 ${RES.icon.coins}</b>` });
+  loot.appendChild(coinLine);
+  const xpLine = el('div', { class: 'stat-line', style: { marginTop: '2px' }, html: `<span class="muted">${t('res_xp')}</span><b class="v">+0</b>` });
+  loot.appendChild(xpLine);
   body.appendChild(loot);
+  if (!failed) {
+    countUp(coinLine.querySelector('.v'), Math.max(0, report.coins), 900, '+', ' ' + RES.icon.coins, () => Audio.coins(4));
+    countUp(xpLine.querySelector('.v'), report.xp, 1100, '+', '');
+  } else {
+    coinLine.querySelector('.v').innerHTML = `+${Math.max(0, report.coins)} ${RES.icon.coins}`;
+    xpLine.querySelector('.v').textContent = '+' + report.xp;
+  }
 
   const row = el('div', { class: 'row wrap', style: { gap: '8px', marginTop: '4px' } });
-  if (!mission.training && !failed) {
+  // `doubled` guard: the rewarded-double button must be one-shot, otherwise it
+  // re-renders on the refreshed screen and mints coins forever
+  if (!mission.training && !failed && !report.doubled) {
     row.appendChild(el('button', {
       class: 'btn gold grow', text: t('res_double'),
-      onclick: () => { Audio.coins(6); addResource('coins', report.coins); toast(`+${report.coins} 🪙`, 'good'); this.show('results', { report: { ...report, coins: report.coins * 2, doubled: true }, mission, failed, _noDouble: true }); },
+      onclick: () => {
+        Audio.coins(6);
+        addResource('coins', report.coins);
+        toast(`+${report.coins} 🪙`, 'good');
+        this.show('results', { report: { ...report, coins: report.coins * 2, doubled: true }, mission, failed });
+      },
     }));
   }
   row.appendChild(el('button', { class: 'btn ghost grow', text: t('res_again'), onclick: () => { Audio.uiTap(); this.show('briefing', { mission }); } }));
@@ -394,7 +437,7 @@ BUILDERS.workshop = function () {
     const affordable = canAfford(cost);
     const rankNeed = CFG.tech.rankRequiredPerLevel[next] || 0;
 
-    card.append(
+    const kids = [
       el('div', { class: 'branch-head' }, [
         el('span', { class: 'ic', text: b.icon }),
         el('span', { class: 'nm', text: b.ru }),
@@ -402,31 +445,39 @@ BUILDERS.workshop = function () {
       ]),
       pips,
       el('div', { class: 'small muted', style: { margin: '8px 0', lineHeight: '1.45' }, html: effectText(br, lvl, lvl + 1) }),
-      lvl < b.levels && rankNeed > (s.progress.rank || 0)
-        ? el('div', { class: 'small', style: { color: '#f0a89c', marginBottom: '6px' }, text: `🔒 ${t('ws_need_rank')}: ${rankListName(rankNeed)}` })
-        : null,
-      lvl >= b.levels
-        ? el('div', { class: 'tag gold', text: t('max') })
-        : el('div', { class: 'row spread wrap', style: { gap: '8px' } }, [
-          el('div', { class: 'row wrap', style: { gap: '5px' } },
-            Object.entries(cost).filter(([, v]) => v > 0).map(([k, v]) => el('span', { class: 'res', html: `<span class="ic">${RES.icon[k]}</span>${v}` }))),
-          el('button', {
-            class: 'btn small ' + (affordable && unlocked ? 'primary' : 'ghost'),
-            disabled: !(affordable && unlocked),
-            text: !unlocked && rankNeed > (s.progress.rank || 0) ? `${t('ws_need_rank')} ${rankNeed + 1}` : t('upgrade'),
-            onclick: () => {
-              const r = buyBranch(br);
-              if (r.ok) {
-                Audio.uiUnlock();
-                const gained = namedGain(br, r.level);
-                toast(`${b.icon} ${b.ru} → ур.${r.level}${gained ? ': ' + gained : ''}`, 'good', 3000);
-                this.show('workshop');
-              }
-              else { Audio.uiError(); toast(r.reason === 'locked' ? t('locked') : t('not_enough'), 'bad'); }
-            },
-          }),
-        ])
-    );
+    ];
+    if (lvl < b.levels && rankNeed > (s.progress.rank || 0)) {
+      kids.push(el('div', { class: 'small', style: { color: '#f0a89c', marginBottom: '6px' }, text: `🔒 ${t('ws_need_rank')}: ${rankListName(rankNeed)}` }));
+    }
+    if (lvl >= b.levels) {
+      kids.push(el('div', { class: 'tag gold', text: t('max') }));
+    } else {
+      const costChips = Object.entries(cost).filter(([, v]) => v > 0)
+        .map(([k, v]) => el('span', { class: 'res' + ((s.resources[k] || 0) < v ? ' lack' : ''), html: `<span class="ic">${RES.icon[k]}</span>${v}` }));
+      kids.push(el('div', { class: 'row spread wrap', style: { gap: '8px' } }, [
+        el('div', { class: 'row wrap', style: { gap: '5px' } }, costChips),
+        // NOT disabled: a greyed no-op button feels broken — tap must explain itself
+        el('button', {
+          class: 'btn small ' + (affordable && unlocked ? 'primary' : 'ghost'),
+          style: affordable && unlocked ? null : { opacity: '.55' },
+          text: !unlocked && rankNeed > (s.progress.rank || 0) ? `${t('ws_need_rank')} ${rankNeed + 1}` : t('upgrade'),
+          onclick: () => {
+            const r = buyBranch(br);
+            if (r.ok) {
+              Audio.uiUnlock();
+              const gained = namedGain(br, r.level);
+              toast(`${b.icon} ${b.ru} → ур.${r.level}${gained ? ': ' + gained : ''}`, 'good', 3000);
+              this.show('workshop');
+            } else {
+              Audio.uiError();
+              const bpShort = cost.blueprints && (s.resources.blueprints || 0) < cost.blueprints;
+              toast(r.reason === 'locked' ? t('locked') : (bpShort ? t('need_blueprints') : t('not_enough')), 'bad', 3400);
+            }
+          },
+        }),
+      ]));
+    }
+    card.append(...kids);
     body.appendChild(card);
   }
 
@@ -533,7 +584,7 @@ BUILDERS.crew = function () {
             onclick: () => { const r = toggleActive(c.id); if (!r.ok) { Audio.uiError(); toast(t('locked'), 'bad'); } else { Audio.uiTap(); this.show('crew'); } },
           }),
           el('button', {
-            class: 'btn small ghost', text: `${t('cw_train')} 🪙${CFG.crew.levelCost[c.level] || '—'}`,
+            class: 'btn small ghost', text: `${t('cw_train')} 🪙${trainCost(c.level)}`,
             onclick: () => { const r = trainCrew(c.id); if (r.ok) { Audio.levelUp(); this.show('crew'); } else { Audio.uiError(); toast(r.reason === 'max' ? t('max') : t('not_enough'), 'bad'); } },
           }),
           el('button', { class: 'btn small ghost', text: t('cw_rest'), onclick: () => { restCrew(c.id); Audio.uiBuy(); this.show('crew'); } }),
@@ -553,8 +604,8 @@ BUILDERS.crew = function () {
     const cost = CFG.crew.hireCost[clamp(idx, 1, 4)] || 1500;
     for (const r of roles) {
       hc.appendChild(el('div', { class: 'row spread', style: { padding: '6px 0', borderBottom: '1px dashed rgba(232,220,192,.1)' } }, [
-        el('div', {}, [el('b', { text: `${icons[r]} ${roleName(r, s.lang)}` }), el('div', { class: 'small muted', text: CFG.crew.roles[r].skill.ru })]),
-        el('button', { class: 'btn small primary', text: `🪙${cost}`, onclick: () => { const res = hire(r); res.ok ? (Audio.uiUnlock(), this.show('crew')) : (Audio.uiError(), toast(t('not_enough'), 'bad')); } }),
+        el('div', {}, [el('b', { html: `${icons[r]} ${roleName(r, s.lang)}` }), el('div', { class: 'small muted', text: CFG.crew.roles[r].skill.ru })]),
+        el('button', { class: 'btn small primary', html: `${RES.icon.coins}${cost}`, onclick: () => { const res = hire(r); res.ok ? (Audio.uiUnlock(), this.show('crew')) : (Audio.uiError(), toast(t('not_enough'), 'bad')); } }),
       ]));
     }
     body.appendChild(hc);
@@ -580,8 +631,8 @@ BUILDERS.camp = function () {
   const icons = { quarry: '⛏️', sawmill: '🪓', mine: '⚒️', ropery: '🪢', still: '🔥' };
   const card = el('div', { class: 'card' });
   card.append(el('h2', { text: t('cp_title') }), el('div', { class: 'row spread', style: { marginBottom: '9px' } }, [
-    el('span', { class: 'muted small', text: `${t('cp_stored')}: ${fmt(pendingCamp())}` }),
-    el('button', { class: 'btn small primary', text: t('cp_collect_all'), onclick: () => { const n = collectAll(); if (n > 0) { Audio.coins(4); toast(`+${fmt(n)}`, 'good'); this.show('camp'); } else Audio.uiError(); } }),
+    el('span', { class: 'muted small', text: `${t('cp_stored')}: ${fmt(Math.floor(pendingCamp()))}` }),
+    el('button', { class: 'btn small primary', text: t('cp_collect_all'), onclick: () => { const n = collectAll(); if (n > 0) { Audio.coins(4); toast(`+${fmt(n)}`, 'good'); this.show('camp'); } else { Audio.uiError(); toast(t('camp_nothing'), '', 2000); } } }),
   ]));
   body.appendChild(card);
 
@@ -596,11 +647,11 @@ BUILDERS.camp = function () {
       el('div', { class: 'ic', text: icons[key] }),
       el('div', { class: 'info' }, [
         el('div', { class: 'row spread' }, [el('span', { class: 'nm', text: def.ru }), el('span', { class: 'tag', text: lvl ? `${t('level')} ${lvl}` : t('locked') })]),
-        lvl ? el('div', { class: 'small muted', text: `${t('cp_rate')}: ${def.base * Math.pow(def.growth, lvl - 1).toFixed(1)} · ${t('cp_stored')}: ${fmt(b.stored || 0)}/${fmt(cap)} ${RES.icon[def.res]}` })
+        lvl ? el('div', { class: 'small muted', text: `${t('cp_rate')}: ${campRate(key, lvl).toFixed(1)} · ${t('cp_stored')}: ${fmt(Math.floor(b.stored || 0))}/${fmt(cap)} ${RES.icon[def.res]}` })
           : el('div', { class: 'small muted', text: '—' }),
         lvl ? (() => { const bar = el('div', { class: 'bar thin', style: { marginTop: '5px' } }); bar.appendChild(el('i', { style: { width: pct((b.stored || 0) / cap) + '%' } })); return bar; })() : null,
         el('div', { class: 'row wrap', style: { gap: '6px', marginTop: '7px' } }, [
-          lvl ? el('button', { class: 'btn small ghost', text: t('cp_collect'), onclick: () => { const n = collectBuilding(key); n > 0 ? (Audio.coins(3), this.show('camp')) : Audio.uiError(); } }) : null,
+          lvl ? el('button', { class: 'btn small ghost', text: t('cp_collect'), onclick: () => { const n = collectBuilding(key); if (n > 0) { Audio.coins(3); this.show('camp'); } else { Audio.uiError(); toast(t('camp_nothing'), '', 2000); } } }) : null,
           el('button', {
             class: 'btn small primary', text: `${lvl ? t('upgrade') : t('buy')} · ` + Object.entries(cost).map(([k, v]) => `${RES.icon[k]}${v}`).join(' '),
             onclick: () => { const r = upgradeBuilding(key); r.ok ? (Audio.uiUnlock(), this.show('camp')) : (Audio.uiError(), toast(t('not_enough'), 'bad')); },
@@ -648,7 +699,7 @@ BUILDERS.ammo = function () {
     card.append(
       el('div', { class: 'row spread' }, [
         el('b', { text: `${a.ru}` }),
-        open ? el('span', { class: 'tag good', text: t('cw_ready') }) : el('span', { class: 'tag bad', text: `${t('locked')} · ${t('level')} ${a.unlock}` }),
+        open ? el('span', { class: 'tag good', text: t('cw_ready') }) : el('span', { class: 'tag bad', html: ammoLockLabel(id, a) }),
       ]),
       el('div', { class: 'small muted', style: { margin: '4px 0' }, text: t('ammo_' + id + '_d') }),
       el('div', { class: 'row wrap', style: { gap: '6px' } }, [
@@ -666,10 +717,31 @@ BUILDERS.ammo = function () {
   return this.screen('', [this.head(t('aw_title'), () => this.show('menu')), body]);
 };
 
+/** lock label: rank name required + the tech branch alternative that also opens it */
+function ammoLockLabel(id, a) {
+  const s = S();
+  const list = (s.lang || 'ru') === 'en' ? CFG.ranks.listEn : CFG.ranks.list;
+  let out = `${t('locked')} · ${t('ws_need_rank')}: ${list[clamp(a.unlock, 0, list.length - 1)]}`;
+  const node = Object.entries(CFG.tech.effects.ordnance.nodes || {}).find(([, v]) => v === 'ammo_' + id);
+  if (node) out += ` · ${t('ammo_tech_alt', { b: t('ws_branch_ordnance'), n: node[0] })}`;
+  return out;
+}
+
 // ---------------------------------------------------------------- SETTINGS --
-BUILDERS.settings = function () {
+// `origin` tells where "back" must return to: opening settings from the pause
+// menu used to drop the player into the main menu — i.e. it silently kicked
+// them out of the battle. Now the screen remembers its entry point.
+BUILDERS.settings = function (params = {}) {
   const s = S();
   const set = s.settings;
+  const origin = params.origin || 'menu';
+  const back = () => {
+    if (origin === 'pause') {
+      // the battle might have ended while settings were open (pending-end timers)
+      if (this.game.inBattle) this.game.onPause();
+      else this.show('menu');
+    } else this.show(origin);
+  };
   const body = el('div', { class: 'screen-body' });
 
   const section = (title) => { const c = el('div', { class: 'card' }); c.appendChild(el('h2', { text: title })); body.appendChild(c); return c; };
@@ -685,11 +757,19 @@ BUILDERS.settings = function () {
     inp.addEventListener('change', () => Audio.uiTap());
     parent.appendChild(el('div', { class: 'setting' }, [el('div', { class: 'nm', text: label }), val, inp]));
   };
-  const seg = (parent, label, key, options) => {
+  const seg = (parent, label, key, options, opt = {}) => {
+    const getV = opt.get || (() => set[key]);
     const wrap = el('div', { class: 'seg' });
-    const upd = () => { for (const b of wrap.children) b.classList.toggle('on', b.dataset.v === String(set[key])); };
+    const upd = () => { for (const b of wrap.children) b.classList.toggle('on', b.dataset.v === String(getV())); };
     for (const o of options) {
-      const b = el('button', { dataset: { v: o.v }, text: o.l, onclick: () => { set[key] = o.v; upd(); Audio.uiTap(); Save.markDirty(); this.game.applySettings(); } });
+      const b = el('button', {
+        dataset: { v: o.v }, text: o.l,
+        onclick: () => {
+          if (opt.onPick) opt.onPick(o.v); else set[key] = o.v;
+          upd(); Audio.uiTap(); Save.markDirty(); this.game.applySettings();
+          if (opt.rebuild) this.show('settings', params);   // refresh dependent widgets
+        },
+      });
       wrap.appendChild(b);
     }
     upd();
@@ -697,8 +777,13 @@ BUILDERS.settings = function () {
   };
 
   const g = section(t('st_graphics'));
-  seg(g, t('st_quality'), 'quality', [{ v: 0, l: t('st_q_high') }, { v: 1, l: t('st_q_med') }, { v: 2, l: t('st_q_low') }]);
+  // manual quality pick turns the auto-tuner off (otherwise it silently
+  // overrides the user's choice on the next frame measurement)
+  seg(g, t('st_quality'), 'quality', [{ v: 0, l: t('st_q_high') }, { v: 1, l: t('st_q_med') }, { v: 2, l: t('st_q_low') }],
+    { onPick: (v) => { set.quality = v; set.autoQuality = false; }, rebuild: true });
   toggle(g, t('st_quality_auto'), 'autoQuality');
+  toggle(g, t('st_shadows'), 'shadows');
+  toggle(g, t('st_post'), 'postFx');
   toggle(g, t('st_camera_dynamic'), 'cameraDynamic');
   toggle(g, t('st_fps'), 'showFps', (v) => { CFG.dev.showFps = v; });
 
@@ -715,8 +800,8 @@ BUILDERS.settings = function () {
   slider(ctl, t('st_sens_power'), 'sensPower', 0.4, 2.2, 0.05, (v) => v.toFixed(2) + '×');
   toggle(ctl, t('st_invert_y'), 'invertOrbitY');
   toggle(ctl, t('st_left_hand'), 'leftHanded');
-  toggle(ctl, t('st_precision'), 'precisionAim', (v) => { if (this.game.hud) this.game.hud.togglePrecision(v); });
   toggle(ctl, t('st_assist'), 'aimAssist');
+  toggle(ctl, t('st_autocorrect'), 'autoCorrect');
   toggle(ctl, t('st_predict'), 'showPredict');
   toggle(ctl, t('st_ghost'), 'ghostTrail');
 
@@ -725,21 +810,50 @@ BUILDERS.settings = function () {
   seg(acc, t('st_colorblind'), 'colorBlind', [{ v: 'off', l: '—' }, { v: 'deuteranopia', l: 'D' }, { v: 'protanopia', l: 'P' }, { v: 'tritanopia', l: 'T' }]);
   toggle(acc, t('st_reduce_motion'), 'reduceMotion');
   toggle(acc, t('st_subtitles'), 'subtitles');
-  seg(acc, t('st_lang'), 'langRoot', [{ v: 'ru', l: 'RU' }, { v: 'en', l: 'EN' }]);
-  // language is stored on the save root, not in settings
-  const langWrap = acc.lastChild;
-  for (const b of langWrap.querySelectorAll('button')) {
-    b.classList.toggle('on', b.dataset.v === S().lang);
-    b.onclick = () => { S().lang = b.dataset.v; Save.markDirty(); Audio.uiTap(); this.show('settings'); this.game.applySettings(); };
-  }
+  // language lives on the save root (S().lang), not inside settings
+  seg(acc, t('st_lang'), null, [{ v: 'ru', l: 'RU' }, { v: 'en', l: 'EN' }], {
+    get: () => S().lang || 'ru',
+    onPick: (v) => { S().lang = v; },
+    rebuild: true,   // re-render the screen so every label switches language
+  });
 
   const dev = section(t('st_debug'));
-  toggle(dev, '🧪 Режим тестера (панель механик в бою)', 'testerMode', (v) => { this.game.syncTesterUi(); });
+  toggle(dev, 'Режим тестера (панель механик в бою)', 'testerMode', (v) => { this.game.syncTesterUi(); });
   toggle(dev, 'God mode (ресурсы ∞)', 'godMode', (v) => { CFG.dev.godMode = v; });
   toggle(dev, 'Мгновенный взвод', 'instantCock', (v) => { CFG.dev.instantCock = v; });
   dev.appendChild(el('div', { class: 'row wrap', style: { gap: '6px', marginTop: '8px' } }, [
-    el('button', { class: 'btn small ghost', text: 'Экспорт сейва', onclick: async () => { const str = Save.export(); try { await navigator.clipboard.writeText(str); toast('Скопировано', 'good'); } catch (e) { await modal({ title: 'Save', body: `<textarea style="width:100%;height:120px">${str}</textarea>` }); } } }),
-    el('button', { class: 'btn small ghost', text: 'Импорт сейва', onclick: async () => { const str = prompt('Вставьте код сейва'); if (str && Save.import(str)) { toast('OK', 'good'); this.show('menu'); } else toast('Ошибка', 'bad'); } }),
+    el('button', {
+      class: 'btn small ghost', text: 'Экспорт сейва',
+      onclick: async () => {
+        const str = Save.export();
+        try { await navigator.clipboard.writeText(str); toast('Скопировано', 'good'); }
+        catch (e) {
+          const ta = el('textarea', { style: 'width:100%;height:120px' });
+          ta.value = str;
+          await modal({
+            title: 'Save', dismissable: false,
+            body: el('div', {}, [el('div', { class: 'small muted', style: { marginBottom: '6px' }, text: 'Скопируйте код сейва:' }), ta]),
+            actions: [{ label: t('close'), value: true, class: 'primary' }],
+          });
+        }
+      },
+    }),
+    el('button', {
+      class: 'btn small ghost', text: 'Импорт сейва',
+      // window.prompt() is a no-op in Android WebView — use a real modal instead
+      onclick: async () => {
+        const ta = el('textarea', { style: 'width:100%;height:120px' });
+        const ok = await modal({
+          title: 'Импорт сейва',
+          body: el('div', {}, [el('div', { class: 'small muted', style: { marginBottom: '6px' }, text: 'Вставьте код сейва:' }), ta]),
+          actions: [{ label: t('cancel'), value: false, class: 'ghost' }, { label: t('ok'), value: true, class: 'primary' }],
+        });
+        if (!ok) return;
+        const str = (ta.value || '').trim();
+        if (str && Save.import(str)) { toast('OK', 'good'); this.game.applySettings(); this.show('menu'); }
+        else toast('Ошибка импорта', 'bad');
+      },
+    }),
     el('button', {
       class: 'btn small danger', text: t('st_reset'),
       onclick: async () => { if (await confirmBox(t('menu_reset'), t('menu_reset_warn'), t('confirm'), t('cancel'))) { Save.reset(); location.reload(); } },
@@ -747,7 +861,7 @@ BUILDERS.settings = function () {
   ]));
   dev.appendChild(el('div', { class: 'small muted', style: { marginTop: '8px' }, text: `v${CFG.VERSION} · ${TECH_NODE_COUNT} узлов · build ${BUILD_HASH}` }));
 
-  return this.screen('', [this.head(t('st_title'), () => this.show('menu')), body]);
+  return this.screen('', [this.head(t('st_title'), back), body]);
 };
 
 // ------------------------------------------------------------------- PAUSE --
@@ -755,11 +869,51 @@ BUILDERS.pause = function ({ onResume }) {
   const body = el('div', { class: 'screen-body center', style: { display: 'flex', flexDirection: 'column', justifyContent: 'center', gap: '10px' } });
   body.append(
     el('button', { class: 'btn primary', style: { width: '100%', minHeight: '56px' }, text: t('pz_resume'), onclick: () => { Audio.uiTap(); onResume(); } }),
-    el('button', { class: 'btn ghost', style: { width: '100%' }, text: t('st_title'), onclick: () => this.show('settings') }),
+    el('button', { class: 'btn ghost', style: { width: '100%' }, text: t('st_title'), onclick: () => { Audio.uiTap(); this.show('settings', { origin: 'pause' }); } }),
     el('button', { class: 'btn ghost', style: { width: '100%' }, text: t('pz_restart'), onclick: async () => { if (await confirmBox(t('pz_restart'), t('pz_retreat_warn'), t('confirm'), t('cancel'))) { Audio.uiTap(); this.game.restartMission(); } } }),
     el('button', { class: 'btn danger', style: { width: '100%' }, text: t('pz_retreat'), onclick: async () => { if (await confirmBox(t('pz_retreat'), t('pz_retreat_warn'), t('confirm'), t('cancel'))) { Audio.uiBack(); this.game.endMission(false, true); } } }),
+    el('button', { class: 'btn ghost', style: { width: '100%' }, text: t('menu_exit'), onclick: async () => { if (await confirmBox(t('menu_exit'), 'Закрыть приложение? Прогресс сохранён.', t('confirm'), t('cancel'))) this.game.exitApp(true); } }),
   );
   return this.screen('', [this.head(t('pz_title'), () => onResume()), body]);
 };
 
+/** animate a number from 0 to value with ease-out; optional suffix HTML and a done-callback */
+function countUp(node, value, ms, prefix = '', suffix = '', onDone = null) {
+  const t0 = performance.now();
+  const tick = (now) => {
+    const k = Math.min(1, (now - t0) / ms);
+    const e = 1 - Math.pow(1 - k, 3);
+    node.innerHTML = prefix + Math.round(value * e) + suffix;
+    if (k < 1) requestAnimationFrame(tick);
+    else if (onDone) onDone();
+  };
+  requestAnimationFrame(tick);
+}
+
+/** DOM confetti burst for victory screens */
+function spawnConfetti(root) {
+  const wrap = el('div', { class: 'confetti' });
+  const colors = ['#d9a62e', '#b3372c', '#5c8a3a', '#4a8fb5', '#e8dcc0', '#8a6ab3'];
+  for (let i = 0; i < 70; i++) {
+    const p = el('i');
+    p.style.left = Math.random() * 100 + '%';
+    p.style.background = colors[i % colors.length];
+    p.style.animationDelay = (Math.random() * 1.4).toFixed(2) + 's';
+    p.style.animationDuration = (2.4 + Math.random() * 2.2).toFixed(2) + 's';
+    p.style.transform = `rotate(${Math.random() * 360}deg)`;
+    p.style.width = (5 + Math.random() * 7) + 'px';
+    p.style.height = (8 + Math.random() * 10) + 'px';
+    wrap.appendChild(p);
+  }
+  root.appendChild(wrap);
+  setTimeout(() => wrap.remove(), 6000);
+}
+
 export const BUILD_HASH = typeof __BUILD_HASH__ !== 'undefined' ? __BUILD_HASH__ : 'dev';
+SH__ : 'dev';
+ILD_HASH__ !== 'undefined' ? __BUILD_HASH__ : 'dev';
+__ : 'dev';
+D_HASH__ : 'dev';
+SH__ : 'dev';
+ILD_HASH__ !== 'undefined' ? __BUILD_HASH__ : 'dev';
+__ : 'dev';

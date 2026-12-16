@@ -8,7 +8,7 @@ import { Audio } from './core/audio.js';
 import { Input } from './core/input.js';
 import { Save, S, addResource, canAfford, pay, events as saveEvents, checkDaily, applyOfflineGains, costToCoins, lootToCoins } from './core/save.js';
 import { t } from './core/i18n.js';
-import { applyA11y, toast, el, qs, modal } from './ui/dom.js';
+import { applyA11y, toast, el, qs, clear, modal } from './ui/dom.js';
 import { UI } from './ui/screens.js';
 import { BattleHUD } from './ui/hud.js';
 import { WorldScene } from './world/scene.js';
@@ -22,9 +22,9 @@ import { VFX } from './systems/vfx.js';
 import { CameraRig } from './systems/camera.js';
 import { Weather } from './systems/weather.js';
 import { Enemy } from './systems/enemy.js';
-import { Economy, tickCamp } from './systems/economy.js';
+import { Economy, tickCamp, campRate } from './systems/economy.js';
 import { computeMods, addXp, unlockedAmmo, ammoCost, grantTrophy, activeSynergies } from './systems/progression.js';
-import { SkillDirector, activeCrew, addFatigue, crewMods, roleDef } from './systems/crew.js';
+import { SkillDirector, activeCrew, addFatigue, addCrewXp, crewMods, roleDef } from './systems/crew.js';
 import { generateMission, campaignList, recordMissionResult, typeName, describeObjectives } from './systems/missions.js';
 
 const UP = new THREE.Vector3(0, 1, 0);
@@ -120,12 +120,15 @@ class Game {
 
     // save
     await Save.load();
-    checkDaily();
+    this._dailyToast(checkDaily());
     const offline = applyOfflineGains();
     this.applySettings();
 
     // build an idle "camp" scene behind the menu
     this._buildMenuScene();
+    // GPU sanity check for offscreen rendering — needs the menu scene in place
+    this.world.postSelfOk = this.world.selfTestPost();
+    this.world.setPostFx(S().settings.postFx !== false);
     this._bindImpacts();
 
     this.ui.show('menu');
@@ -149,8 +152,9 @@ class Game {
   _buildMenuScene() {
     const rng = makeRng(20240915);
     this.terrain = new Terrain(rng.int(1, 99999), 'meadow');
-    this.scene.add(this.terrain.buildMesh(this.materials));
-    this.world.buildBackdrop(rng);
+    this.terrainMesh = this.terrain.buildMesh(this.materials);   // MUST be tracked: otherwise the menu terrain survives into missions
+    this.scene.add(this.terrainMesh);
+    this.world.buildBackdrop(rng, 'meadow');
     this.world.buildFlora(rng, this.terrain, this.world.quality.grass, 'meadow');
     this.world.buildCampProps(rng, this.terrain);
     this.debris = new DebrisSystem(this.scene, this.materials);
@@ -159,6 +163,8 @@ class Game {
     this.rig = new CameraRig(this.camera, this.uiRoot);
     this.weather = new Weather(this.scene, this.physics, this.world.lights);
     this.weather.configure({ id: 'calm', wind: 0.15 }, rng);
+    this.world.applySkyTheme('sunset');
+    this.world.setShadowArea(14, 76);
     this.physics.attach(this.terrain, this.structures);
 
     // show off the machine in the menu
@@ -184,7 +190,7 @@ class Game {
     Input.on('pan', (d) => this.rig.pan(d.dx, d.dy));
     Input.on('dbltap', () => {
       if (this.inBattle) this.rig.setMode('battle', { force: true, target: this.trebuchet.root.position.clone().add(new THREE.Vector3(0, 3, 12)), dist: 26, az: 180, pol: 62 });
-      else { this.rig.reset(); }
+      else this._frameMenuCamera();
       Audio.uiTap();
     });
     Input.on('tap', (d) => this._onViewportTap(d));
@@ -209,6 +215,17 @@ class Game {
       this.selectedTarget = best;
       this.vfx.markTarget(best.center, Math.max(2.5, this._targetRadius(best)));
       Audio.uiTap();
+      // tap-to-solve: instantly lay the current ammo on the target (aimAssist)
+      if (S().settings.aimAssist) {
+        const pt = this._targetAimPoint(best) || best.center;
+        const sol = this._solveAim(pt, this.selectedAmmo);
+        if (sol && sol.d < 12) {
+          this.trebuchet.setAim(sol.az, sol.el, clamp(sol.pw, CFG.ballistics.powerMin, CFG.ballistics.powerMax));
+          this.hud.aimValues = { az: this.trebuchet.aim.az, el: this.trebuchet.aim.el, power: this.trebuchet.aim.power };
+          this.hud.setAimReadout(this.hud.aimValues);
+          this._updatePrediction();
+        }
+      }
       const def = CFG.targetTypes[best.type] || {};
       toast(`${def.ru || best.type} · HP ${Math.round(best.hp)}/${Math.round(best.hp0)} · ${best.bounty > 0 ? '+' : ''}${best.bounty} 🪙`, '', 2100);
       this.rig.setMode('battle', { target: best.center.clone(), dist: clamp(bestD + 24, 16, 46) });
@@ -227,22 +244,32 @@ class Game {
   _bindVisibility() {
     document.addEventListener('visibilitychange', () => {
       if (document.hidden) { Audio.suspend(); this.paused = true; if (this.inBattle) Save.save(true); }
-      else { Audio.resume(); this.paused = false; this.frame.last = nowMs(); }
+      else {
+        Audio.resume();
+        // do NOT auto-resume if the pause/settings screens are open over a battle
+        const screenOpen = this.ui.current === 'pause' || this.ui.current === 'settings';
+        if (!(this.inBattle && screenOpen)) { this.paused = false; this.timeFreeze = false; }
+        this.frame.last = nowMs();
+      }
     });
     window.addEventListener('pagehide', () => Save.save(true));
     window.addEventListener('beforeunload', () => Save.save(true));
     // keyboard fallback for desktop debugging
     window.addEventListener('keydown', (e) => {
       if (!this.inBattle) return;
+      // don't hijack keys while the user types in a field (save-import modal etc.)
+      const ae = document.activeElement;
+      if (ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA')) return;
       const k = e.key.toLowerCase();
       if (k === 'escape' || k === 'p') this.onPause();
       if (k === ' ') { e.preventDefault(); this.onFireButton(); }
-      if (k === 'arrowleft') this.trebuchet.nudgeAim(1, 0);   // screen-left = +az
-      if (k === 'arrowright') this.trebuchet.nudgeAim(-1, 0);
-      if (k === 'arrowup') this.trebuchet.nudgeAim(0, 1);
-      if (k === 'arrowdown') this.trebuchet.nudgeAim(0, -1);
-      if (k === 'q') this.aimPower(-0.05);
-      if (k === 'e') this.aimPower(0.05);
+      const mul = e.shiftKey ? (CFG.aim.fineMul || 0.25) : 1;   // Shift = fine
+      if (k === 'arrowleft') this.trebuchet.nudgeAim(1 * mul, 0);   // screen-left = +az
+      if (k === 'arrowright') this.trebuchet.nudgeAim(-1 * mul, 0);
+      if (k === 'arrowup') this.trebuchet.nudgeAim(0, 1 * mul);
+      if (k === 'arrowdown') this.trebuchet.nudgeAim(0, -1 * mul);
+      if (k === 'q') this.aimPower(-0.05 * mul);
+      if (k === 'e') this.aimPower(0.05 * mul);
       if (k === 'r') this.onRepair(true);
       if (k === 'f2' && S().settings.testerMode) { e.preventDefault(); this.toggleDevPanel(); }
     });
@@ -253,7 +280,11 @@ class Game {
     if (!cap) return;
     if (cap.Plugins && cap.Plugins.App) {
       cap.Plugins.App.addListener('backButton', () => {
-        if (this.inBattle) this.onPause();
+        if (this.inBattle) {
+          // back from settings/pause returns to the battle, never out of it
+          if (this.ui.current === 'pause') this.onResumeBattle();
+          else this.onPause();
+        }
         else if (this.ui.current && this.ui.current !== 'menu') this.ui.show('menu');
         else if (cap.Plugins.App.exitApp) cap.Plugins.App.exitApp();
       });
@@ -286,7 +317,10 @@ class Game {
     Audio.setVolume('ui', s.ui);
     Audio.setMuted(!!s.muted);
     applyA11y(s);
-    CFG.dev.showFps = s.showFps === undefined ? CFG.dev.showFps : s.showFps;
+    // dev/debug flags live in the save and must survive a reload
+    CFG.dev.showFps = !!s.showFps;
+    CFG.dev.godMode = !!s.godMode;
+    CFG.dev.instantCock = !!s.instantCock;
     CFG.render.qualityStart = s.quality;
     this.perf.auto = s.autoQuality;
     this.perf.index = s.quality;
@@ -296,17 +330,43 @@ class Game {
       if (this.debris) this.debris.max = q.debrisMax;
     }
     if (this.rig) CFG.camera.dynamic = s.cameraDynamic;
+    if (this.world) {
+      this.world.setShadows(s.shadows !== false);
+      if (this.world.postSelfOk === undefined) this.world.postSelfOk = this.world.selfTestPost();
+      const wantPost = s.postFx !== false;
+      this.world.setPostFx(wantPost);
+      if (wantPost && !this.world.postEnabled && !this._postWarned) {
+        this._postWarned = true;
+        setTimeout(() => toast(t('post_unsupported'), '', 3200), 1200);
+      }
+    }
     document.documentElement.style.setProperty('--ui-scale', String(s.uiScale || 1));
     if (this.hud) this.hud._syncZones();
+    // toggles that affect the live battle view must apply immediately
+    if (this.inBattle) { this._updatePrediction(); this._renderGhosts(); }
+    this.syncTesterUi();
   }
 
   onScreen(name) {
     this.menuOrbit = name === 'menu';
-    if (name !== 'none') Input.setEnabled(false);
-    if (name === 'menu' && this.trebuchet && !this.inBattle) {
-      this.rig.lookAtTrebuchet(new THREE.Vector3(0, 0, 0));
-      this.rig.distGoal = 21; this.rig.azGoal = 214; this.rig.polGoal = 70;
-    }
+    // the main menu is see-through: keep gestures alive so the camp scene can
+    // be orbited behind it (every other screen blocks input)
+    if (name === 'menu') Input.setEnabled(!this.inBattle);
+    else if (name !== 'none') Input.setEnabled(false);
+    if (name === 'menu' && this.trebuchet && !this.inBattle) this._frameMenuCamera();
+  }
+
+  _frameMenuCamera() {
+    this.rig.lookAtTrebuchet(new THREE.Vector3(0, 0, 0));
+    this.rig.distGoal = 21; this.rig.azGoal = 214; this.rig.polGoal = 70;
+  }
+
+  /** login-streak reward announcement (boot + midnight rollover) */
+  _dailyToast(info) {
+    if (!info || !info.newDay || info.firstEver) return;
+    const bp = info.reward.blueprints ? ' +1 📜' : '';
+    toast(t('daily_reward', { n: info.streak, coins: info.reward.coins, bp }), 'good', 4200);
+    Audio.coins(5);
   }
 
   // ============================================================= MISSIONS ==
@@ -325,6 +385,8 @@ class Game {
     this.paused = false;
     this.battleTime = 0;
     this.survivedSeconds = 0;
+    this.streak = 0;
+    this.streakBest = 0;
     this.shotsThisMission = [];
     this.ghostTraces = [];
     this.lastShotTrace = null;
@@ -333,19 +395,23 @@ class Game {
     this.timeFreeze = false;
     this._wearWarned = false;
     this._reachWarned = false;
+    this._celebrated = false;
     this.shotInFlight = false;
 
     // ---- modifiers
     const cm = crewMods();
     this.mods = computeMods(cm, this.skills.buffMods());
     this.trebuchet && this.trebuchet.setModifiers(this.mods);
+    this.skills.reset();   // cooldowns/buffs must not leak between missions
 
     // ---- rebuild world for this mission
     this._buildMissionWorld(mission);
 
     // ---- economy
-    mission.supply = Math.round(mission.supply * (1 + (this.mods.supply || 0) * 0.12));
-    this.economy.beginMission(mission);
+    // NOTE: mission.supply must NOT be mutated here — restarting the mission
+    // used to compound the quartermaster bonus into the mission object forever.
+    const supplyEff = Math.round(mission.supply * (1 + (this.mods.supply || 0) * 0.12));
+    this.economy.beginMission(mission, supplyEff);
     // shells were paid for in the briefing loadout; here we only consume counts
     this.loadout = mission._loadout ? { ...mission._loadout.ammo } : { stone: 10 };
     if (mission.training) this.loadout.stone = Math.max(this.loadout.stone || 0, 24);
@@ -377,15 +443,17 @@ class Game {
     this.rig.targetGoal.set(-1, 2.4, mission.dist * 0.26);
 
     // ---- enemy
-    this.enemy.setup(this.structures.targets, mission.garrison, this.trebuchet.root.position);
+    this.enemy.setup(this.structures.targets, mission.garrisonSpec || { archer: mission.garrison, spear: 0, engineer: 0, crew: 0, commander: 1 },
+      (this.missionFort && this.missionFort.slots) || [], this.trebuchet.root.position, mission.biome);
     this.enemy.enabled = !mission.training;
+    this.rattle = 0; this.rattleT = 0; this._crushToasted = false;
 
     // ---- HUD
     this.hud.show(true);
     this.hud.toggleNodes(false);
     this.hud.buildAmmo();
     this.hud.buildSkills();
-    this.hud.togglePrecision(!!S().settings.precisionAim);
+    this.hud.setStreak(0);
     this.hudAimChanged({ az: 0, el: 45, power: 0.7 });
     this._updateHud(0);
 
@@ -412,8 +480,8 @@ class Game {
 
   _buildMissionWorld(mission) {
     // tear down
-    if (this.terrainMesh) { this.scene.remove(this.terrainMesh); this.terrainMesh.geometry.dispose(); }
-    if (this.waterMesh) this.scene.remove(this.waterMesh);
+    if (this.terrainMesh) { this.scene.remove(this.terrainMesh); this.terrainMesh.geometry.dispose(); this.terrainMesh = null; }
+    if (this.waterMesh) { this.scene.remove(this.waterMesh); this.waterMesh.geometry.dispose(); this.waterMesh = null; }
     this.world.disposeDecor();
     this.structures.clear();
     this.debris.clear();
@@ -429,13 +497,17 @@ class Game {
     const hasWater = ['river', 'coast'].includes(mission.biome);
     if (hasWater) { this.waterMesh = this.terrain.waterMesh(this.materials); this.scene.add(this.waterMesh); }
 
-    this.world.buildBackdrop(rng);
+    this.world.buildBackdrop(rng, mission.biome);
     this.world.buildFlora(rng, this.terrain, this.world.quality.grass, mission.biome);
     this.world.buildCampProps(rng, this.terrain);
     this.world.setQuality(this.perf.index);
+    // shadow frustum covers the firing corridor: machine (z≈0) → fort (z≈dist).
+    // Tight = more shadow-map texels per metre; trees outside never cast anyway.
+    this.world.setShadowArea(mission.dist * 0.5, 34 + mission.dist * 0.55);
 
     this.physics.attach(this.terrain, this.structures);
     this.structures.terrain = this.terrain;
+    this.structures.onBlockDrop = (b) => this.enemy && this.enemy.crushCheck(b);
     this.trebuchet.terrain = this.terrain;
     this.trebuchet.place(0, 0, Math.PI / 2);   // local -X → world +Z (the fort)
 
@@ -449,6 +521,9 @@ class Game {
 
     this.weather.setWinter(mission.biome === 'winter');
     this.weather.configure(mission.mod, rng);
+    // sky/lighting/fog follow the mission modifier or the biome's theme pool
+    // (_pickSkyTheme existed but was never called — every battle looked like sunset)
+    this.world.applySkyTheme(this._pickSkyTheme(mission, rng));
 
     // boss phases
     if (mission.isBoss) {
@@ -475,6 +550,17 @@ class Game {
       g.add(cone);
     }
     this.world.decor.add(g);
+  }
+
+  /** modifier wins; otherwise a random theme from the biome's pool (mission seed) */
+  _pickSkyTheme(mission, rng) {
+    const bd = CFG.world.biomes[mission.biome] || CFG.world.biomes.meadow;
+    const modId = mission.mod ? mission.mod.id : 'calm';
+    if (modId === 'night') return mission.biome === 'winter' ? 'aurora' : 'night';
+    if (modId === 'rain') return 'storm';
+    if (modId === 'fog') return 'mist';
+    if (modId === 'gale') return bd.skies[0];
+    return rng.pick(bd.skies);
   }
 
   _ammoColor(id) {
@@ -550,12 +636,21 @@ class Game {
     const origin = tb.predictOrigin(this._tmpV);
     const dir = tb.launchDir(this._tmpV2);
     const speed = tb.launchSpeed(tb.aim.power);
-    const pts = this.ballistics.predict(origin, dir, speed, this.selectedAmmo, { points: 110, dt: 0.06 });
+    // full flight truth: arc ends at the DETONATION point (fuse/blast/pierce/bounce),
+    // wind evolves exactly as it will during the real flight
+    const pred = this.ballistics.predictFull(origin, dir, speed, this.selectedAmmo, { points: 110, dt: 0.06, windT0: this.time });
+    const pts = pred.pts;
     const sigma = this._currentSpread();
-    let impact = pts.hit || (pts.length ? pts[pts.length - 1] : null);
-    if (impact) {
-      const pt = impact.point || impact;
-      impact = { ...impact, point: pt, groundY: this.terrain ? this.terrain.heightAt(pt.x, pt.z) : 0 };
+    let impact = null;
+    if (pred.detonation) {
+      const pt = pred.detonation;
+      const col = { boom: 0xff8a4a, shrapnel: 0xbfc6cc, fire: 0xff5a1e, bees: 0xd8b45a, pierce: 0x9aa0a6 }[ammo.vfx] || 0xffd27a;
+      impact = {
+        point: pt,
+        groundY: this.terrain ? this.terrain.heightAt(pt.x, pt.z) : 0,
+        radius: pred.radius, tof: pred.tof, color: col,
+        label: `${Math.round(pt.distanceTo(origin))} ${t('unit_m')} · ${pred.tof.toFixed(1)} ${t('unit_s')}` + (pred.radius ? ` · R ${pred.radius.toFixed(1)} ${t('unit_m')}` : ''),
+      };
     }
     // empirical spread: fire virtual sample shots through the SAME integrator
     // (walls & terrain included) so the circle shows where shells CAN land
@@ -570,7 +665,9 @@ class Game {
       impact.cx = samples.center.x; impact.cz = samples.center.z;
       impact.cgroundY = this.terrain ? this.terrain.heightAt(samples.center.x, samples.center.z) : 0;
     }
-    this.vfx.showPrediction(pts, impact, samples.cep, samples.points);
+    // ghost continuation: fuse burn / bounce / pierce chain (one secondary polyline)
+    const secondary = pred.fusePts || pred.bouncePts || pred.piercePts;
+    this.vfx.showPrediction(pts, impact, samples.cep, samples.points, secondary);
     this.hud.setCep(samples.cep);
     this._prediction = { pts, impact, cep: samples.cep, sigma };
     return this._prediction;
@@ -585,6 +682,7 @@ class Game {
     if (this.skills.has('precise')) s *= 0.25;
     if (this.mods.flags.windComp) s *= 0.85;
     if (S().settings.aimAssist) s *= 0.8;   // on-screen assist steadies the aim
+    s *= 1 + this.rattleNow();             // «расчёт прижат» стрелами с стен
     return clamp(s * (1 + extra), 0.12, 16);
   }
 
@@ -615,8 +713,8 @@ class Game {
         .applyAxisAngle(axis, el * s)
         .normalize();
       const sp = speed * (1 + this._rngSpread() * 0.004);
-      const pr = this.ballistics.predict(origin, d, sp, this.selectedAmmo, { points: 70, dt: 0.06 });
-      const end = pr.hit ? pr.hit.point : pr[pr.length - 1];
+      const pr = this.ballistics.predictFull(origin, d, sp, this.selectedAmmo, { points: 70, dt: 0.06, windT0: this.time });
+      const end = pr.detonation || (pr.pts.length ? pr.pts[pr.pts.length - 1] : null);
       if (end) pts.push(end.clone());
     }
     if (pts.length) {
@@ -712,6 +810,7 @@ class Game {
 
       Audio.fire(clamp(data.power, 0.3, 1));
       Audio.whistle(speed, 0);
+      this.hud.subtitle('💥 ' + t('sub_shot'));
       this.vfx.dustPuff(tb.root.position.clone().add(new THREE.Vector3(0, 0.4, 0)), 8, 1.6, 0xb0a088);
       this.vfx.addShake(0.20 + data.power * 0.16);
       vibrate([16, 30, 22]);
@@ -741,6 +840,7 @@ class Game {
         setTimeout(() => {
           if (!this.inBattle) return;
           toast(t('hint_sling_broke'), 'bad');
+          this.hud.subtitle(t('hint_sling_broke'));
           Audio.nodeDamage();
           if (this.currentShot) { this.currentShot.vel.multiplyScalar(0.35); this.currentShot.vel.y -= 6; }
         }, 220);
@@ -810,8 +910,16 @@ class Game {
 
   _onImpact(res) {
     const eco = this.economy;
+    if (res.kind === 'distract') { toast(t('hint_distract'), 'good', 1800); return; }
+    // impact shock knocks down defenders near the contact point
+    if (res.point && this.enemy && this.enemy.enabled && (res.kind === 'miss' || res.kind === 'hit' || res.kind === 'destroy')) {
+      const ammo = CFG.ammo[res.ammoId] || CFG.ammo.stone;
+      this.enemy.hurtArea(res.point, 1.7, ammo.dmg * 0.45);
+    }
     if (res.kind === 'hit' || res.kind === 'destroy') {
+      this._bumpStreak();
       const txt = Math.round(res.damage);
+      this.hud.subtitle('💥 ' + t('sub_hit'));
       this.vfx.floater(res.point, (res.crit ? '✷ ' : '') + txt, res.crit ? 'crit' : 'dmg');
       if (res.target && this.selectedTarget === res.target) {
         this.hud.flashTargetBar();
@@ -824,17 +932,30 @@ class Game {
       this._checkTargetEvents();
       if (this.tutorial.step === 2) this._tutNext();
     } else if (res.kind === 'blast' || res.kind === 'chain') {
+      this._bumpStreak();
       eco.recordHit(true, false);
       this._perfectCheck(res.point);
       this._checkTargetEvents();
-      this.vfx.floater(res.point, '💥 ' + Math.round(res.damage || 0), 'crit');
+      this.vfx.floater(res.point, icon('burst') + ' ' + Math.round(res.damage || 0), 'crit');
     } else if (res.kind === 'miss') {
+      this.streak = 0;
+      this.hud.setStreak(0);
       eco.recordHit(false, false);
       Audio.miss();
       this.lastMiss = res.point ? res.point.clone() : null;
       this._missHint(res.point);
       if (this.selectedTarget) this._correctionHint(res.point, this.selectedTarget.center);
+      // near-miss encouragement: a close miss is a promise, not a failure
+      if (res.point && this.selectedTarget) {
+        const d = res.point.distanceTo(this.selectedTarget.center);
+        if (d < 3.2) {
+          this.vfx.floater(res.point.clone().add(new THREE.Vector3(0, 1.4, 0)), t('hint_near'), 'hit');
+          Audio.uiTap();
+        }
+      }
     }
+    // shot-level spectacle: multi-kill / mass-collapse announcements
+    this._shotSpectacle(res);
     // camera back to the machine
     if (!res.kind || res.kind !== 'chain') {
       this.shotInFlight = false;
@@ -852,12 +973,25 @@ class Game {
     this._maybeEndMission();
   }
 
+  /** consecutive-impact streak: small escalating coin bounty on destroyed targets */
+  _bumpStreak() {
+    this.streak = (this.streak || 0) + 1;
+    if (this.streak > (this.streakBest || 0)) this.streakBest = this.streak;
+    this.hud.setStreak(this.streak);
+    if (this.streak === 3 || this.streak === 5 || (this.streak >= 8 && this.streak % 4 === 0)) {
+      toast(t('streak_hit', { n: this.streak }), 'good', 1600);
+      Audio.crit();
+    }
+  }
+  streakMul() { return this.streak >= 2 ? 1 + Math.min(0.4, 0.08 * (this.streak - 1)) : 1; }
+
   _perfectCheck(point) {
     if (!this.selectedTarget) return;
     const d = point.distanceTo(this.selectedTarget.center);
     if (d < CFG.missions.perfectShotBonus.radius) {
       this.economy.recordHit(true, true);
       this.vfx.floater(point.clone().add(new THREE.Vector3(0, 2, 0)), t('hint_perfect'), 'good');
+      this.world.setFlash(0xffe6a8, 0.35);
       Audio.crit();
       vibrate([12, 40, 12]);
     }
@@ -875,6 +1009,7 @@ class Game {
 
   _correctionHint(missPoint, targetPoint) {
     if (!S().settings.aimAssist) return;
+    const autoApply = !!S().settings.autoCorrect;   // default OFF: the aim is yours
     const dx = targetPoint.x - missPoint.x, dz = targetPoint.z - missPoint.z;
     const short = dz;                        // fell short along the +Z firing lane
     const dist = Math.max(6, Math.hypot(dx, dz));
@@ -884,12 +1019,16 @@ class Game {
     const a = this.hud.aimValues;
     const naz = clamp(a.az + azDelta, CFG.ballistics.azimuthMin, CFG.ballistics.azimuthMax);
     const npw = clamp(a.power + pwDelta, CFG.ballistics.powerMin, CFG.ballistics.powerMax);
-    this.trebuchet.setAim(naz, a.el, npw);
-    this.hud.aimValues = { az: naz, el: a.el, power: npw };
-    this.hud.setAimReadout(this.hud.aimValues);
-    this._updatePrediction();
+    if (autoApply) {
+      this.trebuchet.setAim(naz, a.el, npw);
+      this.hud.aimValues = { az: naz, el: a.el, power: npw };
+      this.hud.setAimReadout(this.hud.aimValues);
+      this._updatePrediction();
+    }
     if (Math.abs(azDelta) > 0.4 || Math.abs(pwDelta) > 0.01) {
-      toast(`Поправка внесена: азимут ${azDelta >= 0 ? '+' : ''}${azDelta.toFixed(1)}°, мощность ${pwDelta >= 0 ? '+' : ''}${Math.round(pwDelta * 100)}%`, '', 2400);
+      toast(autoApply
+        ? `Поправка внесена: азимут ${azDelta >= 0 ? '+' : ''}${azDelta.toFixed(1)}°, мощность ${pwDelta >= 0 ? '+' : ''}${Math.round(pwDelta * 100)}%`
+        : `Подсказка: азимут ${azDelta >= 0 ? '+' : ''}${azDelta.toFixed(1)}°, мощность ${pwDelta >= 0 ? '+' : ''}${Math.round(pwDelta * 100)}%`, '', 2400);
     }
   }
 
@@ -909,10 +1048,20 @@ class Game {
           Audio.success();
           grantTrophy(tg.type);
           this.economy.targetsDestroyed++;
+          this.world.setFlash(0xd9a62e, 0.4);
           vibrate([14, 30, 14]);
+          // streak bounty: consecutive-impact series pays extra coins per kill
+          if (this.streak >= 2) {
+            const bonus = Math.max(1, Math.round((tg.bounty > 0 ? tg.bounty : 30) * (this.streakMul() - 1)));
+            this.economy.addBounty(bonus);
+            this.vfx.floater(tg.center.clone().add(new THREE.Vector3(0, 2.6, 0)), `🔥×${this.streak} +${bonus} 🪙`, 'good');
+          }
           if (tg.type === 'engine') this.enemy.setAlert(clamp(this.enemy.alertLevel + 0.2, 0, 1));
           if (tg.type === 'commander' || tg.type === 'banner') this.enemy.setAlert(1);
         }
+        if (tg.type === 'commander') this.enemy.killCommanderUnit();
+        if (tg.type === 'banner') this.enemy.onBannerDown();
+        if (tg.type === 'engine') this.enemy.onEngineDown(tg);
         if (this.selectedTarget === tg) { this.selectedTarget = null; this.vfx.unmarkTarget(); this._autoAimSuggest(); }
         if (this.bossPhase) this._bossPhaseCheck();
       }
@@ -932,11 +1081,51 @@ class Game {
     }
   }
 
+  rattleNow() { return this.rattleT > 0 ? this.rattle : 0; }
+
   _onEnemyEvent(name, data) {
-    if (name === 'incoming') { toast(t('hud_incoming'), 'bad', 1400); Audio.alarm(); vibrate([20, 40, 20]); }
+    if (name === 'unitKilled') {
+      const bounty = data.bounty || 3;
+      this.economy.addBounty(bounty);
+      const st = S().stats; st.soldiersKilled = (st.soldiersKilled || 0) + 1;
+      Save.markDirty();
+      this.vfx.floater(data.pos.clone().add(new THREE.Vector3(0, 1.5, 0)), `+${bounty} ${icon('coins')}`, 'good');
+      this.vfx.dustPuff(data.pos.clone().add(new THREE.Vector3(0, 0.8, 0)), 4, 0.5, 0x8a4a3a);
+      Audio.unitDie();
+      if (data.tag === 'crush' && !this._crushToasted) { this._crushToasted = true; toast(t('hint_crushed'), '', 2600); }
+      return;
+    }
+    if (name === 'rout') {
+      toast(t('hint_rout'), 'good', 3000);
+      this.hud.subtitle('📯 ' + t('hint_rout'));
+      Audio.routHorn();
+      return;
+    }
+    if (name === 'volleyImpact') {
+      const A = CFG.enemy.archer;
+      this.rattle = Math.min(A.debuffCap, (this.rattleT > 0 ? this.rattle : 0) + A.spreadDebuff);
+      this.rattleT = A.debuffSec;
+      this.vfx.floater(this.trebuchet.root.position.clone().add(new THREE.Vector3(0, 4.4, 0)), t('sub_volley'), 'bad');
+      this.vfx.dustPuff(data.pos.clone().add(new THREE.Vector3(0, 0.6, 0)), 3, 0.4, 0xb0a088);
+      this.vfx.addShake(0.05);
+      Audio.arrowThud();
+      this._cepDirty = true;
+      return;
+    }
+    if (name === 'engineDown') {
+      this.hud.subtitle('💥 ' + t('sub_engine_down'));
+      return;
+    }
+    if (name === 'commanderDown') {
+      this.hud.subtitle('📯 ' + t('sub_commander_down'));
+      return;
+    }
+    if (name === 'incoming') { toast(t('hud_incoming'), 'bad', 1400); this.hud.subtitle('⚠️ ' + t('hud_incoming')); this.world.setFlash(0x8a3a2c, 0.3); Audio.alarm(); vibrate([20, 40, 20]); }
     if (name === 'playerHit') {
       this._cepDirty = true;      // node damage changes spread -> refresh the area
       this.economy.nodeDamageTaken += data.dmg;
+      this.hud.subtitle('🛠️ ' + t('sub_node'));
+      this.world.setFlash(0xb3372c, 0.85);
       this.vfx.floater(this.trebuchet.root.position.clone().add(new THREE.Vector3(0, 4, 0)), `−${Math.round(data.dmg)}`, 'bad');
       toast(`${t('hint_node_broken', { n: t('node_' + data.node) })} — ${nodeConsequence(data.node)}`, 'bad', 2400);
       this.hud.renderNodes();
@@ -949,11 +1138,18 @@ class Game {
         Audio.repair();
       }
     }
-    if (name === 'wave') { toast('Волна!', 'bad', 1400); this.enemy.setAlert(1); }
+    if (name === 'wave') {
+      toast(t('hint_wave', { n: data.burst || 2 }), 'bad', 2200);
+      this.hud.subtitle('⚠️ ' + t('hud_incoming'));
+      this.world.setFlash(0x8a6ab3, 0.45);
+      this.enemy.setAlert(1);
+    }
   }
 
   _frameDestroyed() {
     toast(t('hint_frame_broke'), 'bad', 3200);
+    this.hud.subtitle(t('hint_frame_broke'));
+    this.world.setFlash(0xb3372c, 1.0);
     Audio.fail();
     this.vfx.addShake(0.5);
     this.vfx.explosion(this.trebuchet.root.position.clone().add(new THREE.Vector3(0, 2, 0)), 3.2, 'boom');
@@ -1079,14 +1275,14 @@ class Game {
         tb.setAim(azT, el, pw);
         const dir = tb.launchDir(this._tmpV2);
         const origin = tb.predictOrigin(this._tmpV);
-        const pts = this.ballistics.predict(origin, dir, tb.launchSpeed(pw), ammoId, { points: 160, dt: 0.045 });
-        const end = pts.hit ? pts.hit.point : pts[pts.length - 1];
+        const pred = this.ballistics.predictFull(origin, dir, tb.launchSpeed(pw), ammoId, { points: 160, dt: 0.045, windT0: this.time });
+        const end = pred.detonation || (pred.pts.length ? pred.pts[pred.pts.length - 1] : null);
         if (!end) continue;
         let d = end.distanceTo(targetPoint);
         // Scoring: contacting the selected target is best; contacting ANY hostile
         // block is still productive (a fort is contiguous); civilian hits and
         // bare-ground misses are what we avoid.
-        const hitBlock = pts.hit && pts.hit.block ? pts.hit.block : null;
+        const hitBlock = pred.hit && pred.hit.block ? pred.hit.block : null;
         if (hitBlock) {
           if (hitBlock.civilian) d += 30;
           else if (targetPoint.__cid !== undefined && hitBlock.cid === targetPoint.__cid) d *= 0.3;
@@ -1094,7 +1290,7 @@ class Game {
         } else {
           d += 2.5;
         }
-        if (!best || d < best.d) best = { d, az: azT, el, pw, pts };
+        if (!best || d < best.d) best = { d, az: azT, el, pw, pts: pred.pts };
         if (best.d < 1.1) break outer;
       }
     }
@@ -1154,12 +1350,73 @@ class Game {
     this._updatePrediction();
   }
 
+  // ------------------------------------------------------------ app control --
+  exitApp(force = false) {
+    Save.save(true);
+    const cap = window.Capacitor;
+    if (cap && cap.Plugins && cap.Plugins.App && cap.Plugins.App.exitApp) {
+      cap.Plugins.App.exitApp().catch(() => {});
+      return;
+    }
+    window.close();
+    setTimeout(() => toast('Закройте вкладку браузера — веб-версия не может закрыться сама', '', 3000), 200);
+  }
+
+  resetCamera() {
+    if (!this.rig) return;
+    if (this.inBattle && this.mission) {
+      this.rig.setMode('battle', { force: true });
+      this.rig.azGoal = 168; this.rig.polGoal = 74; this.rig.distGoal = 34;
+      this.rig.targetGoal.set(this.trebuchet.root.position.x - 1, 2.4, this.mission.dist * 0.26);
+      this.rig.manualOffset.set(0, 0, 0);
+    } else {
+      this.rig.lookAtTrebuchet(new THREE.Vector3(0, 0, 0));
+      this.rig.distGoal = 21; this.rig.azGoal = 214; this.rig.polGoal = 70;
+    }
+    Audio.uiTap();
+    toast(t('cam_reset'), '', 900);
+  }
+
+  /** victory fireworks + banner before the results screen */
+  _celebrate(report) {
+    if (this._celebrated) return;
+    this._celebrated = true;
+    const fort = this.structures.targets.find((t2) => t2.priority > 0);
+    const center = fort ? fort.center.clone() : new THREE.Vector3(0, 4, this.mission.dist);
+    center.y += 6;
+    this.rig.setMode('battle', { target: center.clone().setY(center.y * 0.6), dist: 46, pol: 72, az: 180 });
+    const colors = [0xd9a62e, 0xb3372c, 0x5c8a3a, 0x4a8fb5, 0xe8dcc0];
+    for (let i = 0; i < 5; i++) {
+      setTimeout(() => {
+        if (!this.inBattle && i > 1) return;
+        const p = center.clone().add(new THREE.Vector3((Math.random() - 0.5) * 22, Math.random() * 8, (Math.random() - 0.5) * 14));
+        this.vfx.fireworkBurst(p, colors[i % colors.length]);
+        this.audio.explode(0.75);
+      }, i * 320);
+    }
+    const banner = el('div', { class: 'vic-banner' }, [
+      el('h1', { text: t('vic_title') }),
+      el('p', { text: t('vic_sub') }),
+    ]);
+    this.uiRoot.appendChild(banner);
+    setTimeout(() => banner.remove(), 2600);
+    Audio.success();
+    this.hud.subtitle('🎺 ' + t('sub_victory'));
+    this.world.setFlash(0xd9a62e, 0.6);
+    vibrate([30, 60, 30, 60, 60]);
+  }
+
   // ============================================================ END MISSION ==
   _maybeEndMission() {
     if (!this.inBattle || this.pendingEnd) return;
     const m = this.mission;
     const complete = m.checkComplete(this.economy, this.structures);
-    if (complete) { this.pendingEnd = 'win'; setTimeout(() => this.endMission(true), 900); return; }
+    if (complete) {
+      this.pendingEnd = 'win';
+      this._celebrate();
+      setTimeout(() => this.endMission(true), 2300);
+      return;
+    }
     const anyShells = Object.values(this.loadout || {}).some((v) => v > 0);
     const noBudget = this.economy.supplyLeft < CFG.missions.shotCostSupply;
     if (!this.shotInFlight && !anyShells) {
@@ -1182,6 +1439,9 @@ class Game {
     if (!this.inBattle) return;
     this.inBattle = false;
     this.pendingEnd = null;
+    this.selectedTarget = null;
+    this.currentShot = null;
+    this.shotInFlight = false;
     this.hud.show(false);
     this.vfx.hidePrediction();
     this.vfx.hideGhost();
@@ -1203,16 +1463,31 @@ class Game {
     }
     const report = this.economy.finish(this.structures, this.mods);
     report.refund = refund;
+    report.bestStreak = this.streakBest || 0;
+    report.garrisonKilled = this.enemy.killed || 0;
+    report.garrisonTotal = this.enemy.totalSoldiers || 0;
     if (retreated) { report.rank = 'D'; report.objectiveDone = false; }
     report.xp = won ? report.xp : Math.round(report.xp * 0.4);
+    // accuracy-streak mastery bonus (win only)
+    if (won && (this.streakBest || 0) >= 3) report.xp += Math.min(90, 15 * (this.streakBest - 2));
 
     if (refund > 0) setTimeout(() => toast(`Возврат неиспользованных ядер: ${refund} шт.`, '', 2600), 900);
     if (won) {
       this.economy.payout(report, this.mods);
+      // contract reward promised in the briefing (was never paid before 1.4.1 —
+      // the whole blueprint economy starved because of this)
+      const mult = CFG.missions.rankRewardMul[report.rank] || 1;
+      const rp = this.mission.rewardPreview || {};
+      const granted = [];
+      for (const k of ['coins', 'stone', 'wood', 'metal', 'rope', 'pitch', 'blueprints']) {
+        const v = Math.round((rp[k] || 0) * mult);
+        if (v > 0) { addResource(k, v); granted.push(`${CFG.resources.icon[k]}${v}`); }
+      }
+      if (granted.length) setTimeout(() => toast(`${t('res_contract')}: ${granted.join(' ')}`, 'good', 3200), 700);
       addXp(report.xp);
       recordMissionResult(this.mission, report);
-      // crew xp
-      for (const c of activeCrew()) addXp(0), (c.xp += Math.round(report.xp * 0.25));
+      // crew xp — through addCrewXp so levels actually tick up
+      for (const c of activeCrew()) addCrewXp(c.id, Math.round(report.xp * 0.25));
       Save.markDirty();
       Audio.rankS ? (report.rank === 'S' ? Audio.rankS() : Audio.success()) : Audio.success();
       if (this.mission.isDaily) { S().progress.daily.done = true; Save.markDirty(); }
@@ -1235,18 +1510,33 @@ class Game {
   restartMission() {
     const m = this.mission;
     this.inBattle = false;
+    this.paused = false;
+    this.timeFreeze = false;
+    this.pendingEnd = null;
+    this.enemy.enabled = false;
     this.hud.show(false);
+    this.vfx.hidePrediction();
+    this.vfx.hideGhost();
+    this.vfx.unmarkTarget();
     this.ui.show('briefing', { mission: m });
   }
 
   _buildMenuScene2() {
     // rebuild a light menu backdrop without wiping the save/UI
     if (this.terrainMesh) { this.scene.remove(this.terrainMesh); this.terrainMesh.geometry.dispose(); }
-    if (this.waterMesh) this.scene.remove(this.waterMesh);
+    if (this.waterMesh) { this.scene.remove(this.waterMesh); this.waterMesh = null; }
     this.world.disposeDecor();
     this.structures.clear();
     this.debris.clear();
     this.vfx.clearTransient();
+    this.vfx.hidePrediction();
+    this.vfx.hideGhost();
+    this.vfx.unmarkTarget();
+    // battle leftovers (shells in flight, enemy volley meshes, soldiers) must
+    // not survive into the menu scene
+    this.ballistics.clear();
+    this.enemy.clear();
+    this.physics.activeBodies.length = 0;
     const rng = makeRng(20240915);
     this.terrain = new Terrain(rng.int(1, 99999), 'meadow');
     this.terrainMesh = this.terrain.buildMesh(this.materials);
@@ -1254,6 +1544,8 @@ class Game {
     this.world.buildBackdrop(rng);
     this.world.buildFlora(rng, this.terrain, this.world.quality.grass, 'meadow');
     this.world.buildCampProps(rng, this.terrain);
+    this.world.applySkyTheme('sunset');
+    this.world.setShadowArea(14, 76);
     this.physics.attach(this.terrain, this.structures);
     this.trebuchet.terrain = this.terrain;
     this.trebuchet.place(0, 0, Math.PI / 2);
@@ -1270,10 +1562,21 @@ class Game {
   // ================================================================= PAUSE ==
   onPause() {
     if (!this.inBattle) return;
+    // Escape/back while the pause menu is open = resume (toggle)
+    if (this.ui.current === 'pause') { this.onResumeBattle(); return; }
     this.paused = true;
     this.timeFreeze = true;
     Input.setEnabled(false);
-    this.ui.show('pause', { onResume: () => { this.ui.hide(); this.paused = false; this.timeFreeze = false; this.hud.show(true); Input.setEnabled(true); } });
+    this.ui.show('pause', { onResume: () => this.onResumeBattle() });
+  }
+
+  onResumeBattle() {
+    if (!this.inBattle) { this.ui.show('menu'); return; }
+    this.ui.hide();
+    this.paused = false;
+    this.timeFreeze = false;
+    this.hud.show(true);      // also re-enables Input
+    Input.setEnabled(true);
   }
 
   // ============================================================= TUTORIAL ==
@@ -1305,7 +1608,7 @@ class Game {
     S().progress.tutorialDone = true;
     Save.markDirty();
     addResource('coins', 120);
-    toast('+120 🪙 за обучение', 'good');
+    toast('+120 ' + icon('coins') + ' ' + (S().lang === 'en' ? 'for training' : 'за обучение'), 'good');
   }
 
   // ================================================================== LOOP ==
@@ -1331,6 +1634,10 @@ class Game {
     this.time += dtReal;
     Audio.tickMusic();
 
+    // camp idle production ticks once per real second while the app is open
+    this._campAcc = (this._campAcc || 0) + dtReal;
+    if (this._campAcc >= 1) { tickCamp(this._campAcc); this._dailyToast(checkDaily()); this._campAcc = 0; }
+
     // time scaling (freeze while aiming, slow-mo on impact)
     let scale = 1;
     if (this.paused || this.timeFreeze) scale = 0.0001;
@@ -1339,7 +1646,10 @@ class Game {
 
     if (this.inBattle && !this.paused) {
       this.battleTime += dt;
+      if (this.rattleT > 0) this.rattleT -= dt;
       if (this.mission && this.mission.timeLimit) this.survivedSeconds += dt;
+      // the DEFEND 'survive' objective is checked against the economy object
+      this.economy.survivedSeconds = this.survivedSeconds;
     }
 
     // ---- systems
@@ -1350,7 +1660,7 @@ class Game {
       this.debris.update(this.physics, dt);
       this.ballistics.update(dt);
       this.skills.update(dtReal);
-      this.enemy.update(dt, { trebuchet: this.trebuchet, structures: this.structures, missionKind: this.mission ? this.mission.kind : null });
+      this.enemy.update(dt, { trebuchet: this.trebuchet, structures: this.structures, missionKind: this.mission ? this.mission.kind : null, missionChapter: this.mission ? this.mission.chapter : 1 });
       this._updateHud(dtReal);
     } else {
       this.debris.update(this.physics, Math.min(dt, dtReal * 0.5));
@@ -1421,7 +1731,8 @@ class Game {
 
     // objective line with LIVE per-objective progress
     const prog = this.structures.targetProgress();
-    const objText = `${t('kind_' + m.kind)} · ${prog.hostileDone}/${prog.hostile}`;
+    const gar = this.enemy.totalSoldiers ? ` · 🗡 ${this.enemy.killed}/${this.enemy.totalSoldiers}` : '';
+    const objText = `${t('kind_' + m.kind)} · ${prog.hostileDone}/${prog.hostile}${gar}`;
     const sub = this._objectiveLines(m).join('<br>');
     this.hud.setObjective(objText, sub);
 
@@ -1437,8 +1748,10 @@ class Game {
     this.hud.setResources(entries);
     this.hud.setSupply(eco.supplyLeft, eco.budget);
 
-    // wind
-    this.hud.setWind(this.weather.hud());
+    // wind (+3 s forecast when the «Чтец ветра» synergy is active)
+    const windHud = this.weather.hud();
+    if (this.mods.flags.windForecast) windHud.forecast = this.physics.windAt(this.time + 3);
+    this.hud.setWind(windHud);
 
     // timer
     this.hud.setTimer(m.timeLimit ? Math.max(0, m.timeLimit - this.survivedSeconds) : null, m.timeLimit ? 'Продержаться' : null);
@@ -1502,23 +1815,89 @@ class Game {
   }
 
   _buildDevPanel(p) {
-    const row = (label, fn) => {
-      const b = el('button', { text: label, onclick: () => { fn(); this._updateHud(0); } });
+    clear(p);
+    const row = (label, fn, guard) => {
+      const b = el('button', {
+        text: label,
+        onclick: () => {
+          if (guard && !guard()) return;
+          fn();
+          this._updateHud(0);
+          if (p.classList.contains('on')) this._buildDevPanel(p);   // refresh labels/state
+        },
+      });
       p.appendChild(b);
     };
+    const inBattle = () => {
+      if (!this.inBattle) { toast('Доступно только в бою', 'bad', 1400); return false; }
+      return true;
+    };
     p.appendChild(el('div', { text: '🧪 ТЕСТЕР', style: { fontWeight: '700', marginBottom: '4px' } }));
-    row('+500 всех ресурсов', () => { for (const id of ['stone', 'wood', 'metal', 'rope', 'pitch', 'coins']) addResource(id, 500); });
-    row('+200 снабжения', () => { this.economy.budget += 200; });
-    row('Ядра +99 (все типы)', () => { for (const id of CFG.ammoOrder) this.loadout[id] = (this.loadout[id] || 0) + 99; this.hud.buildAmmo(); });
-    row('God-mode ' + (CFG.dev.godMode ? 'OFF' : 'ON'), () => { CFG.dev.godMode = !CFG.dev.godMode; });
-    row('Мгновенный взвод ' + (CFG.dev.instantCock ? 'OFF' : 'ON'), () => { CFG.dev.instantCock = !CFG.dev.instantCock; });
-    row('Полный ремонт машины', () => { for (const id of CFG.trebuchet.nodes) this.trebuchet.repairNode(id, 1e5); this.hud.renderNodes(); this._cepDirty = true; });
-    row('Износ 90% (проверка дуги)', () => { for (const id of CFG.trebuchet.nodes) { const n = this.trebuchet.nodes[id]; n.hp = n.max * 0.1; } this.trebuchet._syncNodesVisual(); this.hud.renderNodes(); this._cepDirty = true; this._updatePrediction(); });
-    row('Разрушить выбранную цель', () => { const t = this.selectedTarget; if (t) for (const b of t.blocks) if (b.alive) this.structures.damage(b, 1e6, { source: 'dev' }); });
-    row('Залп врага по мне', () => { if (this.enginesSafe()) this.enemy._fireAtPlayer(0.9, 2); });
+    row('+500 всех ресурсов', () => { for (const id of ['stone', 'wood', 'metal', 'rope', 'pitch', 'coins']) addResource(id, 500); toast('+500 ресурсов', 'good', 1000); });
+    row('+200 снабжения', () => { this.economy.budget += 200; toast('Снабжение +200', 'good', 1000); }, inBattle);
+    row('Ядра +99 (все типы)', () => { for (const id of CFG.ammoOrder) this.loadout[id] = (this.loadout[id] || 0) + 99; this.hud.buildAmmo(); toast('Ядра +99', 'good', 1000); }, inBattle);
+    row('God-mode: ' + (CFG.dev.godMode ? 'ВКЛ' : 'выкл'), () => { CFG.dev.godMode = !CFG.dev.godMode; });
+    row('Мгновенный взвод: ' + (CFG.dev.instantCock ? 'ВКЛ' : 'выкл'), () => { CFG.dev.instantCock = !CFG.dev.instantCock; });
+    row('Полный ремонт машины', () => { for (const id of CFG.trebuchet.nodes) this.trebuchet.repairNode(id, 1e5); this.hud.renderNodes(); this._cepDirty = true; toast('Машина как новая', 'good', 1200); }, inBattle);
+    row('Износ 90% (проверка дуги)', () => { for (const id of CFG.trebuchet.nodes) { const n = this.trebuchet.nodes[id]; n.hp = n.max * 0.1; } this.trebuchet._syncNodesVisual(); this.hud.renderNodes(); this._cepDirty = true; this._updatePrediction(); toast('Ужасный износ', 'bad', 1200); }, inBattle);
+    row('Разрушить выбранную цель', () => {
+      if (!this.selectedTarget) { toast('Сначала выберите цель: тап по крепости', 'bad', 1800); return; }
+      const t = this.selectedTarget;
+      for (const b of t.blocks) if (b.alive) this.structures.damage(b, 1e6, { source: 'dev' });
+      this._checkTargetEvents();
+    }, inBattle);
+    row('Залп врага по мне', () => {
+      if (!this.enginesSafe()) { toast('В этой миссии нет орудий врага', 'bad', 1600); return; }
+      this.enemy._fireAtPlayer(0.9, 2);
+    }, inBattle);
     row('Пересчитать разброс', () => { this._cepDirty = true; this._updatePrediction(); });
-    row('Победа (results S)', () => this.endMission(true));
-    row('Провал (results D)', () => this.endMission(false));
+    row('Небо: следующая тема', () => {
+      const keys = Object.keys(CFG.world.skies);
+      this._skyIdx = ((this._skyIdx === undefined ? keys.indexOf(this.world.skyThemeId || 'sunset') : this._skyIdx) + 1) % keys.length;
+      this.world.applySkyTheme(keys[this._skyIdx]);
+      toast('Небо: ' + keys[this._skyIdx], '', 1200);
+    });
+    row('Победа (results)', () => this.endMission(true), inBattle);
+    row('Провал (results)', () => this.endMission(false), inBattle);
+    row('Закрыть', () => p.classList.remove('on'));
+  }
+  enginesSafe() { return this.enemy && this.enemy.engines && this.enemy.engines.length > 0; }
+}
+
+// ===================================================================== boot ==
+const game = new Game();
+window.__GAME__ = game;
+window.__S__ = S;   // dev/QA hook: live save state
+window.__CFG__ = CFG; // dev/QA hook: live balance/config
+
+async function start() {
+  try {
+    await game.boot();
+  } catch (e) {
+    console.error(e);
+    const s = qs('#splash');
+    if (s) s.innerHTML = `<div class="lg" style="color:#ff9a86">Ошибка запуска</div><pre style="max-width:86vw;overflow:auto;font-size:11px;opacity:.8">${String(e && e.stack || e)}</pre>`;
+  }
+}
+
+// first user gesture unlocks audio (WebView requirement)
+const unlock = () => { Audio.resume(); window.removeEventListener('touchstart', unlock); window.removeEventListener('pointerdown', unlock); };
+window.addEventListener('touchstart', unlock, { passive: true });
+window.addEventListener('pointerdown', unlock);
+
+if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start);
+else start();
+se start();
+OMContentLoaded', start);
+else start();
+� тема', () => {
+      const keys = Object.keys(CFG.world.skies);
+      this._skyIdx = ((this._skyIdx === undefined ? keys.indexOf(this.world.skyThemeId || 'sunset') : this._skyIdx) + 1) % keys.length;
+      this.world.applySkyTheme(keys[this._skyIdx]);
+      toast('Небо: ' + keys[this._skyIdx], '', 1200);
+    });
+    row('Победа (results)', () => this.endMission(true), inBattle);
+    row('Провал (results)', () => this.endMission(false), inBattle);
     row('Закрыть', () => p.classList.remove('on'));
   }
   enginesSafe() { return this.enemy && this.enemy.engines && this.enemy.engines.length > 0; }

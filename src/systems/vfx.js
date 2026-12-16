@@ -101,6 +101,14 @@ export class VFX {
     this.predLine.frustumCulled = false;
     this.predLine.visible = false;
     scene.add(this.predLine);
+    // ---- ricochet prediction (tech node «Предсказание рикошета»)
+    this.predLine2 = new THREE.Line(new THREE.BufferGeometry(), materials.pred.clone());
+    this.predLine2.material.transparent = true;
+    this.predLine2.material.opacity = 0.4;
+    this.predLine2.material.depthTest = true;
+    this.predLine2.frustumCulled = false;
+    this.predLine2.visible = false;
+    scene.add(this.predLine2);
     this.predDots = [];
     for (let i = 0; i < CFG.ballistics.predictPoints; i++) {
       const s = new THREE.Sprite(materials.dot.clone());
@@ -160,6 +168,24 @@ export class VFX {
       scene.add(d);
       this.cepDots.push(d);
     }
+
+    // ---- blast radius ring at the predicted detonation point
+    this.blastRing = new THREE.Mesh(
+      new THREE.RingGeometry(0.86, 1, 30),
+      new THREE.MeshBasicMaterial({ color: 0xff8a4a, transparent: true, opacity: 0.5, side: THREE.DoubleSide, depthWrite: false })
+    );
+    this.blastRing.rotation.x = -Math.PI / 2;
+    this.blastRing.visible = false;
+    scene.add(this.blastRing);
+    // ---- world-anchored impact label (distance · time of flight · radius)
+    this.impactLabel = null;
+    if (domLayer) {
+      this.impactLabel = document.createElement('div');
+      this.impactLabel.className = 'impact-label';
+      this.impactLabel.style.display = 'none';
+      domLayer.appendChild(this.impactLabel);
+    }
+    this._impactWorld = new THREE.Vector3();
 
     // ---- target outline marker
     this.targetMarker = new THREE.Mesh(
@@ -245,6 +271,25 @@ export class VFX {
     if (kind === 'fire') { this.fireBurst(pos, Math.round(16 * f)); this.addFireLight(pos, radius, 1.6); }
     this.addShake(0.30 * f);
     this.hitStop = Math.max(this.hitStop, CFG.ballistics.slowmo.hitstop);
+  }
+
+  /** celebratory firework: colored flash + spark crown + smoke */
+  fireworkBurst(pos, colorHex) {
+    const q = this.quality;
+    this.flashes.spawn(pos, { life: 0.22, size: 3.4, grow: 1.5, opacity: 0.95, color: colorHex });
+    const n = Math.round(26 * q);
+    for (let i = 0; i < n; i++) {
+      const a = (i / n) * Math.PI * 2 + this.rng.range(-0.1, 0.1);
+      const sp = this.rng.range(7, 15);
+      const d = new THREE.Vector3(Math.cos(a) * sp, this.rng.range(2, 8), Math.sin(a) * sp);
+      this.sparks.spawn(pos.clone(), {
+        life: this.rng.range(0.7, 1.3), size: this.rng.range(0.22, 0.4), grow: -0.25, opacity: 0.95,
+        color: this.rng.chance(0.35) ? 0xfff0c0 : colorHex,
+        vel: d, gravity: 11, drag: 0.7,
+      });
+    }
+    this.smokeColumn(pos, Math.round(5 * q), 0.8, 0x5a554c);
+    this.addShake(0.06);
   }
 
   splash(pos, force = 1) {
@@ -344,13 +389,37 @@ export class VFX {
   }
 
   // -------------------------------------------------------- trajectory viz ---
-  showPrediction(points, impact, cepRadius, samplePoints) {
+  showPrediction(points, impact, cepRadius, samplePoints, bouncePoints) {
     if (!points || points.length < 2) { this.hidePrediction(); return; }
     const pos = [];
     for (let i = 0; i < points.length; i++) pos.push(points[i].x, points[i].y, points[i].z);
     this.predLine.geometry.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
     this.predLine.geometry.setDrawRange(0, points.length);
     this.predLine.visible = true;
+
+    // blast radius ring + label at the detonation point
+    if (impact && impact.radius > 0 && impact.point) {
+      const gy = impact.groundY !== undefined ? impact.groundY : impact.point.y;
+      this.blastRing.position.set(impact.point.x, gy + 0.14, impact.point.z);
+      this.blastRing.scale.setScalar(Math.max(0.6, impact.radius));
+      this.blastRing.material.color.setHex(impact.color || 0xff8a4a);
+      this.blastRing.visible = true;
+    } else this.blastRing.visible = false;
+    if (this.impactLabel) {
+      if (impact && impact.point && CFG.ballistics.tofLabel !== false) {
+        this._impactWorld.copy(impact.point); this._impactWorld.y += 0.6;
+        this.impactLabel.textContent = impact.label || '';
+        this.impactLabel.style.display = '';
+      } else this.impactLabel.style.display = 'none';
+    }
+
+    // second arc: fuse burn / bounce / pierce continuation
+    if (bouncePoints && bouncePoints.length > 1) {
+      const pos2 = [];
+      for (const p of bouncePoints) pos2.push(p.x, p.y, p.z);
+      this.predLine2.geometry.setAttribute('position', new THREE.Float32BufferAttribute(pos2, 3));
+      this.predLine2.visible = true;
+    } else this.predLine2.visible = false;
 
     // dots strided across the WHOLE arc so lob trajectories read end-to-end
     const vis = Math.min(this.predDots.length, CFG.ballistics.predictVisiblePoints);
@@ -412,6 +481,9 @@ export class VFX {
 
   hidePrediction() {
     this.predLine.visible = false;
+    this.predLine2.visible = false;
+    this.blastRing.visible = false;
+    if (this.impactLabel) this.impactLabel.style.display = 'none';
     this.marker.visible = false;
     this.cepDisk.visible = false;
     this.cepRing.visible = false;
@@ -442,7 +514,7 @@ export class VFX {
     let f = this.floaterPool.find((x) => x.life <= 0);
     if (!f) f = this.floaterPool[0];
     f.life = 0.001; f.maxLife = CFG.vfx.hitNumberLife; f.pos.copy(worldPos); f.vy = 2.4;
-    f.el.textContent = text;
+    f.el.innerHTML = text;   // may carry inline SVG icons (internal strings only)
     f.el.className = 'floater ' + cls;
     f.el.style.display = 'block';
   }

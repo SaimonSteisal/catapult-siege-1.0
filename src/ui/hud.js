@@ -8,6 +8,7 @@ import { clamp, fmt, pct } from '../core/utils.js';
 import { Input } from '../core/input.js';
 import { Audio } from '../core/audio.js';
 import { S } from '../core/save.js';
+import { roleDef } from '../systems/crew.js';
 import { vibrate } from '../core/utils.js';
 
 const RES = CFG.resources;
@@ -17,7 +18,6 @@ export class BattleHUD {
     this.game = game;
     this.root = root;
     this.visible = false;
-    this.precision = false;
     this.aimValues = { az: 0, el: 45, power: 0.7 };
     this._build();
     this._bind();
@@ -69,9 +69,6 @@ export class BattleHUD {
     this.targetBar.innerHTML = `<div class="tb-n"></div><div class="bar thin"><i style="width:100%"></i></div>`;
     this.node.appendChild(this.targetBar);
 
-    // ---- precision sliders
-    this.precPanel = el('div', { class: 'hud-panel', style: { position: 'absolute', left: 'calc(8px + var(--safe-l))', bottom: 'calc(40vh + 16px)', width: 'min(58vw,260px)', display: 'none' } });
-    this.node.appendChild(this.precPanel);
 
     // ---- bottom cluster
     const bottom = el('div', { class: 'hud-bottom' });
@@ -79,20 +76,25 @@ export class BattleHUD {
     // aim pad
     this.aimPad = el('div', { id: 'aimpad' });
     this.aimPad.innerHTML = `
-      <div id="aimread"><span class="az">${t('hud_az')} 0.0°</span><span class="el">${t('hud_el')} 45°</span><span class="pw">${t('hud_pwr')} 70%</span><span class="cep">±0.0 м</span></div>
+      <div id="aimread"><span class="az">${t('hud_az')} 0.0°</span><span class="el">${t('hud_el')} 45°</span><span class="pw">${t('hud_pwr')} 70%</span><span class="cep">±0.0 м</span><span class="streak" style="display:none"></span></div>
       <div class="axis axis-h">⇄ ${t('hud_az')}</div>
       <div class="axis axis-v">⇅ ${t('hud_el')}</div>
       <div class="axis axis-p">⤢ ${t('hud_pwr')}</div>
       <div class="knob"><b>◎</b></div>
       <div class="hint">${t('hud_drag_hint')}</div>
+      <div id="powerstrip"><i></i><b>70%</b></div>
       <div id="cancelzone">${t('hud_cancel_hint')}</div>`;
     this.knob = this.aimPad.querySelector('.knob');
     this.readAz = this.aimPad.querySelector('.az');
     this.readEl = this.aimPad.querySelector('.el');
     this.readPw = this.aimPad.querySelector('.pw');
     this.readCep = this.aimPad.querySelector('.cep');
+    this.streakEl = this.aimPad.querySelector('.streak');
     this.hintEl = this.aimPad.querySelector('.hint');
     this.cancelEl = this.aimPad.querySelector('#cancelzone');
+    this.stripEl = this.aimPad.querySelector('#powerstrip');
+    this.stripFill = this.stripEl.querySelector('i');
+    this.stripVal = this.stripEl.querySelector('b');
 
     // right column
     const right = el('div', { class: 'hud-right' });
@@ -101,14 +103,14 @@ export class BattleHUD {
     this.ammoStrip = el('div', { class: 'ammo-strip' });
     this.fireBtn = el('button', { id: 'firebtn', html: `${t('hud_fire')}<span class="sub"></span>` });
 
-    // tools: repair (hold), inspect, precision, pause
-    this.repairBtn = el('button', { class: 'tool-btn', html: `<span class="ic">🛠️</span><span>${t('hud_repair')}</span>` });
-    this.inspectBtn = el('button', { class: 'tool-btn', html: `<span class="ic">🔍</span><span>${t('hud_inspect')}</span>` });
-    this.precBtn = el('button', { class: 'tool-btn', html: `<span class="ic">🎚️</span><span>${t('hud_aim_mode')}</span>` });
-    this.pauseBtn = el('button', { class: 'tool-btn', html: `<span class="ic">⏸</span>` });
-    this.testBtn = el('button', { class: 'tool-btn', title: 'Tester mode', html: `<span class="ic">🧪</span>`, onclick: () => { Audio.uiTap(); this.game.toggleDevPanel(); } });
+    // tools: repair (hold), inspect, camera, tester, pause
+    this.repairBtn = el('button', { class: 'tool-btn', html: `<span class="ic">${icon('wrench')}</span><span>${t('hud_repair')}</span>` });
+    this.inspectBtn = el('button', { class: 'tool-btn', html: `<span class="ic">${icon('search')}</span><span>${t('hud_inspect')}</span>` });
+    this.camBtn = el('button', { class: 'tool-btn', title: t('cam_reset'), html: `<span class="ic">${icon('home')}</span>`, onclick: () => { Audio.uiTap(); this.game.resetCamera(); } });
+    this.pauseBtn = el('button', { class: 'tool-btn', html: `<span class="ic">${icon('pause')}</span>` });
+    this.testBtn = el('button', { class: 'tool-btn', title: 'Tester mode', html: `<span class="ic">${icon('flask')}</span>`, onclick: () => { Audio.uiTap(); this.game.toggleDevPanel(); } });
     this.testBtn.style.display = S().settings.testerMode ? '' : 'none';
-    this.toolRow.append(this.repairBtn, this.inspectBtn, this.precBtn, this.testBtn, this.pauseBtn);
+    this.toolRow.append(this.repairBtn, this.inspectBtn, this.camBtn, this.testBtn, this.pauseBtn);
 
     right.append(this.skillRow, this.ammoStrip, this.toolRow, this.fireBtn);
     bottom.append(this.aimPad, right);
@@ -118,39 +120,14 @@ export class BattleHUD {
     this.fpsEl = el('div', { id: 'fps' });
     this.node.appendChild(this.fpsEl);
 
+    // sound subtitles (accessibility setting `subtitles`)
+    this.subsEl = el('div', { id: 'subs' });
+    this.node.appendChild(this.subsEl);
+
     this.root.appendChild(this.node);
-    this._buildPrecision();
     requestAnimationFrame(() => this._syncZones());
     window.addEventListener('resize', () => this._syncZones());
     window.addEventListener('orientationchange', () => setTimeout(() => this._syncZones(), 220));
-  }
-
-  _buildPrecision() {
-    clear(this.precPanel);
-    const mk = (label, key, min, max, step, fmtFn) => {
-      const row = el('div', { style: { marginBottom: '8px' } });
-      const lab = el('div', { class: 'row spread small', html: `<span>${label}</span><b data-v></b>` });
-      const inp = el('input', { type: 'range', min, max, step, value: this.aimValues[key], style: { width: '100%', accentColor: '#d9a62e' } });
-      const vEl = lab.querySelector('[data-v]');
-      const upd = () => {
-        const raw = parseFloat(inp.value);
-        this.aimValues[key] = key === 'power' ? clamp(raw / 100, 0, 1) : raw;
-        vEl.textContent = fmtFn(key === 'power' ? this.aimValues[key] : raw);
-        this.game.hudAimChanged(this.aimValues);
-      };
-      inp.addEventListener('input', upd);
-      upd();
-      row.append(lab, inp);
-      this.precPanel.appendChild(row);
-      return { inp, upd };
-    };
-    this.precAz = mk(t('hud_az'), 'az', CFG.ballistics.azimuthMin, CFG.ballistics.azimuthMax, CFG.aim.precisionStepDeg, (v) => v.toFixed(1) + '°');
-    this.precEl = mk(t('hud_el'), 'el', CFG.ballistics.elevationMin, CFG.ballistics.elevationMax, CFG.aim.precisionStepDeg, (v) => v.toFixed(1) + '°');
-    // power is stored internally as 0..1 — the slider works in percent but must
-    // write back the fraction (this was the "8400%" HUD bug)
-    this.precPw = mk(t('hud_pwr'), 'power', CFG.ballistics.powerMin * 100, CFG.ballistics.powerMax * 100, 1, (v) => Math.round(v * 100) + '%');
-    const close = el('button', { class: 'btn small ghost', style: { width: '100%' }, text: t('close'), onclick: () => this.togglePrecision(false) });
-    this.precPanel.appendChild(close);
   }
 
   _syncZones() {
@@ -158,63 +135,95 @@ export class BattleHUD {
     if (!vp || !this.aimPad) return;
     const vpR = vp.getBoundingClientRect();
     const r = this.aimPad.getBoundingClientRect();
-    const cz = this.cancelEl.getBoundingClientRect();
+    // NOTE: #cancelzone is display:none until a drag starts, so its rect can NOT
+    // be measured here. Derive the centre from the pad rect + CSS offsets:
+    // the circle now lives at the LEFT END of the power strip (bottom:44px, left:10px).
+    const size = 92, off = 10, stripGap = 44;
+    const leftHanded = !!S().settings.leftHanded;
+    const cx = leftHanded
+      ? (r.left - vpR.left) + r.width - off - size / 2
+      : (r.left - vpR.left) + off + size / 2;
+    const cy = (r.top - vpR.top) + r.height - stripGap - size / 2;
     Input.setAimZone(
       { x: r.left - vpR.left, y: r.top - vpR.top, w: r.width, h: r.height },
-      { x: cz.left - vpR.left + cz.width / 2, y: cz.top - vpR.top + cz.height / 2 },
+      { x: cx, y: cy },
       CFG.aim.cancelZonePx
     );
   }
 
+  /** sound subtitles — visible captions of key audio events (a11y setting) */
+  subtitle(text) {
+    if (!S().settings.subtitles || !this.subsEl) return;
+    this.subsEl.textContent = text;
+    this.subsEl.classList.add('on');
+    clearTimeout(this._subsT);
+    this._subsT = setTimeout(() => this.subsEl.classList.remove('on'), 1900);
+  }
+
   // ------------------------------------------------------------------- bind ---
   _bind() {
-    Input.on('aimstart', () => {
+    Input.on('aimstart', (d) => {
       this.aimPad.classList.add('active');
       this.cancelEl.classList.add('on');
       this.hintEl.style.opacity = '0';
       this._aimStart = { ...this.aimValues };
       this._lastDx = this._lastDy = 0;
+      // zone by start point: the power strip never fires on release
+      const sr = this.stripEl.getBoundingClientRect();
+      this._aimZone = (d.y >= sr.top - 4) ? 'power' : 'stick';
       this.game.onAimStart();
     });
     Input.on('aimmove', (d) => {
       const st = S().settings;
       const a0 = this._aimStart || this.aimValues;
-      // absolute mapping from the touch origin: sideways = azimuth,
-      // up/down = elevation, drag distance = power delta
-      // screen-space convention: drag right => aim right on screen
-      // (camera looks along +Z, so screen right = world -X = negative azimuth)
-      this.aimValues.az = clamp(a0.az - d.dx * CFG.aim.azDegPerPx * (st.sensAz || 1), CFG.ballistics.azimuthMin, CFG.ballistics.azimuthMax);
-      this.aimValues.el = clamp(a0.el - d.dy * CFG.aim.elDegPerPx * (st.sensEl || 1) * (st.invertOrbitY ? -1 : 1), CFG.ballistics.elevationMin, CFG.ballistics.elevationMax);
-      this.aimValues.power = clamp(a0.power + d.dist * CFG.aim.powerPerPx * (st.sensPower || 1), CFG.ballistics.powerMin, CFG.ballistics.powerMax);
+      const fine = d.fine ? (CFG.aim.fineMul || 0.25) : 1;   // second finger = fine mode
+      if (this._aimZone === 'power') {
+        // absolute mapping along the strip: left = min power, right = max
+        const sr = this.stripEl.getBoundingClientRect();
+        const k = clamp((d.x - sr.left) / Math.max(1, sr.width), 0, 1);
+        const ps = CFG.aim.powerStrip || { min: CFG.ballistics.powerMin, max: CFG.ballistics.powerMax };
+        this.aimValues.power = clamp(ps.min + k * (ps.max - ps.min), CFG.ballistics.powerMin, CFG.ballistics.powerMax);
+      } else {
+        // stick zone: azimuth/elevation ONLY — power no longer coupled to drag radius
+        this.aimValues.az = clamp(a0.az - d.dx * CFG.aim.azDegPerPx * (st.sensAz || 1) * fine, CFG.ballistics.azimuthMin, CFG.ballistics.azimuthMax);
+        this.aimValues.el = clamp(a0.el - d.dy * CFG.aim.elDegPerPx * (st.sensEl || 1) * (st.invertOrbitY ? -1 : 1) * fine, CFG.ballistics.elevationMin, CFG.ballistics.elevationMax);
+      }
       this.game.hudAimChanged(this.aimValues);
-      // knob position
+      this.aimPad.classList.toggle('fine', !!d.fine);
+      // knob position (stick zone only)
       const r = this.aimPad.getBoundingClientRect();
-      const kx = clamp(r.width / 2 + d.dx, 34, r.width - 34);
-      const ky = clamp(r.height * 0.62 + d.dy, 34, r.height - 34);
+      const kx = clamp(r.width / 2 + (this._aimZone === 'stick' ? d.dx : 0), 34, r.width - 34);
+      const ky = clamp(r.height * 0.62 + (this._aimZone === 'stick' ? d.dy : 0), 34, r.height - 34 - 40);
       this.knob.style.left = kx + 'px';
       this.knob.style.top = ky + 'px';
       this.knob.style.transform = `translate(-50%,-50%) scale(${1 + this.aimValues.power * 0.35})`;
-      // cancel zone proximity
-      const cz = this.cancelEl.getBoundingClientRect();
-      const px = r.left + kx, py = r.top + ky;
-      const near = Math.hypot(px - (cz.left + cz.width / 2), py - (cz.top + cz.height / 2)) < CFG.aim.cancelZonePx + 22;
-      this.cancelEl.style.background = near ? 'rgba(179,55,44,.5)' : '';
+      // cancel zone proximity (computed centre — the element itself is hidden)
+      const zone = Input.aimCancelCenter;
+      const near = zone && Math.hypot(d.x - zone.x, d.y - zone.y) < CFG.aim.cancelZonePx + 26;
+      this.cancelEl.style.background = near ? 'rgba(179,55,44,.55)' : '';
+      this.cancelEl.style.borderColor = near ? 'rgba(255,120,100,.9)' : '';
     });
     const endAim = () => {
       this.aimPad.classList.remove('active');
+      this.aimPad.classList.remove('fine');
       this.cancelEl.classList.remove('on');
       this.cancelEl.style.background = '';
       this.knob.style.left = '50%'; this.knob.style.top = '62%'; this.knob.style.transform = 'translate(-50%,-50%)';
       this._lastDx = this._lastDy = 0;
     };
-    Input.on('aimend', (d) => { endAim(); this.game.onAimRelease(this.aimValues); });
+    Input.on('aimend', (d) => {
+      const zone = this._aimZone;
+      endAim();
+      if (zone === 'power') { Audio.uiTap(); return; }   // strip commit ≠ shot
+      this.game.onAimRelease(this.aimValues);
+    });
     Input.on('aimcancel', () => { endAim(); this.game.onAimCancel(); Audio.uiBack(); });
 
     this.fireBtn.addEventListener('click', () => { Audio.uiTap(); vibrate(14); this.game.onFireButton(); });
     this.pauseBtn.addEventListener('click', () => { Audio.uiBack(); this.game.onPause(); });
     this.inspectBtn.addEventListener('click', () => { Audio.uiTap(); this.toggleNodes(); });
-    this.precBtn.addEventListener('click', () => { Audio.uiTap(); this.togglePrecision(); });
-    holdButton(this.repairBtn, CFG.settings_repairHold || 700, () => this.game.onRepair(true), (k) => { this.repairBtn.style.background = `linear-gradient(90deg, rgba(92,138,58,.55) ${k * 100}%, rgba(20,16,12,.8) ${k * 100}%)`; });
+    holdButton(this.repairBtn, CFG.settings_repairHold || 700, () => this.game.onRepair(true), (k) => { this.repairBtn.style.background = `linear-gradient(90deg, rgba(92,138,58,.55) ${k * 100}%, rgba(20,16,12,.8) ${k * 100}%)`; },
+      () => { Audio.uiError(); toast(t('hint_hold_repair'), '', 2000); });
   }
 
   // ------------------------------------------------------------------ state ---
@@ -235,16 +244,6 @@ export class BattleHUD {
     this.game.onInspect(on);
   }
 
-  togglePrecision(force) {
-    this.precision = force === undefined ? !this.precision : force;
-    this.precPanel.style.display = this.precision ? '' : 'none';
-    if (this.precision) {
-      this.precAz.inp.value = this.aimValues.az; this.precAz.upd();
-      this.precEl.inp.value = this.aimValues.el; this.precEl.upd();
-      this.precPw.inp.value = Math.round(this.aimValues.power * 100); this.precPw.upd();
-    }
-  }
-
   setObjective(text, sub) {
     this.objBox.querySelector('.t').textContent = text;
     this.objBox.querySelector('.d').innerHTML = sub || '';
@@ -259,7 +258,10 @@ export class BattleHUD {
 
   setWind(hud) {
     this.windArrow.setAttribute('transform', `rotate(${(hud.dirDeg + 180).toFixed(0)} 26 26)`);
-    this.windSpeed.textContent = `${hud.speed.toFixed(1)} м/с`;
+    // «Чтец ветра»: forecast 3 s ahead next to the current speed
+    this.windSpeed.textContent = hud.forecast !== undefined
+      ? `${hud.speed.toFixed(1)} → ${hud.forecast.toFixed(1)} м/с`
+      : `${hud.speed.toFixed(1)} м/с`;
     this.windSpeed.style.color = hud.speed > 8 ? '#ffb0a0' : hud.speed > 4 ? '#ffd27a' : '';
   }
 
@@ -275,11 +277,27 @@ export class BattleHUD {
     this.readAz.textContent = `${t('hud_az')} ${v.az.toFixed(1)}°`;
     this.readEl.textContent = `${t('hud_el')} ${v.el.toFixed(1)}°`;
     this.readPw.textContent = `${t('hud_pwr')} ${Math.round(v.power * 100)}%`;
-    if (!this.precision) {
-      this.precAz && (this.precAz.inp.value = v.az);
-      this.precEl && (this.precEl.inp.value = v.el);
-      this.precPw && (this.precPw.inp.value = v.power * 100);
+    if (this.stripFill) {
+      const ps = CFG.aim.powerStrip || { min: CFG.ballistics.powerMin, max: CFG.ballistics.powerMax };
+      const k = clamp((v.power - ps.min) / (ps.max - ps.min), 0, 1);
+      this.stripFill.style.width = (k * 100).toFixed(0) + '%';
+      this.stripVal.textContent = Math.round(v.power * 100) + '%';
     }
+  }
+
+  /** consecutive-impact streak badge (🔥 ×N from 2 hits, no misses between) */
+  setStreak(n) {
+    if (!this.streakEl) return;
+    if (n >= 2) {
+      const txt = `🔥 ×${n}`;
+      if (this.streakEl.textContent !== txt) {
+        this.streakEl.textContent = txt;
+        this.streakEl.classList.remove('pop');
+        void this.streakEl.offsetWidth;
+        this.streakEl.classList.add('pop');
+      }
+      this.streakEl.style.display = '';
+    } else this.streakEl.style.display = 'none';
   }
 
   setCep(m) {
@@ -337,8 +355,9 @@ export class BattleHUD {
     const crew = this.game.activeCrewList();
     const icons = { gunner: '🎯', loader: '💪', engineer: '🛠️', commander: '📯' };
     for (const c of crew) {
+      const cd = (roleDef(c.role) || { skill: { cd: 30 } }).skill.cd;
       const b = el('div', {
-        class: 'skill-btn', dataset: { id: c.id },
+        class: 'skill-btn', dataset: { id: c.id, cd: String(cd) },
         html: `<span>${icons[c.role] || '★'}</span><span class="cd"></span><span class="lbl">${c.name.slice(0, 6)}</span>`,
         onclick: () => { const r = this.game.useSkill(c.id); if (!r.ok) { Audio.uiError(); toast(r.reason === 'cooldown' ? `${Math.ceil(r.left)}с` : t('cw_tired'), 'bad'); } },
       });
@@ -353,8 +372,9 @@ export class BattleHUD {
       if (!id) continue;
       const left = map[id] || 0;
       const cd = node.querySelector('.cd');
+      // per-skill cooldown length (was hardcoded to 30 — wrong for 45/60/90 s skills)
+      const total = parseFloat(node.dataset && node.dataset.cd) || 30;
       if (left > 0) {
-        const total = 30;
         cd.style.setProperty('--p', clamp((left / total) * 100, 0, 100) + '%');
         cd.style.background = `conic-gradient(rgba(0,0,0,.72) ${clamp((left / total) * 100, 0, 100)}%, transparent 0)`;
         node.style.opacity = '.62';
@@ -372,7 +392,8 @@ export class BattleHUD {
       const r = clamp(n.hp / n.max, 0, 1);
       const cls = r > 0.6 ? '' : r > 0.3 ? 'warn' : 'crit';
       const cost = CFG.market.repairCost[id] || {};
-      const costStr = Object.entries(cost).map(([k, v]) => `${RES.icon[k]}${v}`).join(' ') + ` +${CFG.missions.repairCostSupply}${RES.icon.supply}`;
+      // plain text for the title attribute (SVG markup would show raw there)
+      const costStr = Object.entries(cost).map(([k, v]) => `${RES.ru[k]} ${v}`).join(', ') + ` + ${CFG.missions.repairCostSupply} ${RES.ru.supply}`;
       const row = el('div', {
         class: 'noderow', style: { cursor: 'pointer', gridTemplateColumns: '1fr 56px auto' },
         html: `<div class="nm">${t('node_' + id)}</div><div class="bar ${cls}"><i style="width:${(r * 100).toFixed(0)}%"></i></div><div class="small muted">${Math.round(r * 100)}%</div>`,
@@ -395,6 +416,30 @@ export class BattleHUD {
 
   setFps(fps, info) {
     if (!CFG.dev.showFps) { this.fpsEl.style.display = 'none'; return; }
+    this.fpsEl.textContent = `${fps} fps · ${info}`;
+  }
+
+  destroy() { this.node.remove(); }
+}
+G.dev.showFps) { this.fpsEl.style.display = 'none'; return; }
+    this.fpsEl.textContent = `${fps} fps · ${info}`;
+  }
+
+  destroy() { this.node.remove(); }
+}
+${fps} fps · ${info}`;
+  }
+
+  destroy() { this.node.remove(); }
+}
+ info) {
+    if (!CFG.dev.showFps) { this.fpsEl.style.display = 'none'; return; }
+    this.fpsEl.textContent = `${fps} fps · ${info}`;
+  }
+
+  destroy() { this.node.remove(); }
+}
+G.dev.showFps) { this.fpsEl.style.display = 'none'; return; }
     this.fpsEl.textContent = `${fps} fps · ${info}`;
   }
 
