@@ -421,27 +421,3 @@ export class BattleHUD {
 
   destroy() { this.node.remove(); }
 }
-G.dev.showFps) { this.fpsEl.style.display = 'none'; return; }
-    this.fpsEl.textContent = `${fps} fps · ${info}`;
-  }
-
-  destroy() { this.node.remove(); }
-}
-${fps} fps · ${info}`;
-  }
-
-  destroy() { this.node.remove(); }
-}
- info) {
-    if (!CFG.dev.showFps) { this.fpsEl.style.display = 'none'; return; }
-    this.fpsEl.textContent = `${fps} fps · ${info}`;
-  }
-
-  destroy() { this.node.remove(); }
-}
-G.dev.showFps) { this.fpsEl.style.display = 'none'; return; }
-    this.fpsEl.textContent = `${fps} fps · ${info}`;
-  }
-
-  destroy() { this.node.remove(); }
-}

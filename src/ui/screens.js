@@ -105,22 +105,22 @@ BUILDERS.menu = function () {
   bottom.append(
     mb(icon('flag'), t('menu_continue'), next ? `${chapterName(next.chapter, s.lang)} · ${next.title}` : t('menu_campaign'), () => this.show('briefing', { mission: next || generateMission(1, 0) }), 'primary wide'),
     el('div', { class: 'menu-grid' }, [
-      mb(icon('map'), t('menu_campaign'), `${S().lang === 'en' ? 'Missions' : 'Миссии'}: ${Object.keys(s.progress.bestRank).length}/40`, () => this.show('contracts')),
-      mb(icon('calendar'), t('menu_daily'), s.progress.daily.done ? '✓' : ((s.progress.daily.loginStreak || 1) > 1 ? `${icon('flame')}${s.progress.daily.loginStreak}` : '!'), () => {
+      mb('🗺️', t('menu_campaign'), `${S().lang === 'en' ? 'Missions' : 'Миссии'}: ${Object.keys(s.progress.bestRank).length}/40`, () => this.show('contracts')),
+      mb('📅', t('menu_daily'), s.progress.daily.done ? '✓' : ((s.progress.daily.loginStreak || 1) > 1 ? `🔥${s.progress.daily.loginStreak}` : '!'), () => {
         if (S().progress.daily.done) { Audio.uiError(); toast(t('daily_done'), '', 2400); return; }
         this.show('briefing', { mission: dailyContract() });
       }),
-      mb(icon('target'), t('menu_trial'), `${s.progress.daily.trials || 0}/3`, () => {
+      mb('🎯', t('menu_trial'), `${s.progress.daily.trials || 0}/3`, () => {
         if ((S().progress.daily.trials || 0) >= 3) { Audio.uiError(); toast(t('trial_limit'), 'bad', 2400); return; }
         this.show('briefing', { mission: trialMission() });
       }),
-      mb(icon('bow'), t('menu_training'), '∞', () => this.show('briefing', { mission: trainingMission() })),
-      mb(icon('compass'), t('menu_workshop'), `${S().lang === 'en' ? 'Nodes' : 'Узлы'}: ${countOwnedTech()}/${TECH_NODE_COUNT}`, () => this.show('workshop')),
-      mb(icon('crew'), t('menu_crew'), `${S().lang === 'en' ? 'On duty' : 'В строю'}: ${activeCrew().length}/${maxSlots()}`, () => this.show('crew')),
-      mb(icon('bomb'), t('menu_ammo'), unlockedAmmo().length + '/' + CFG.ammoOrder.length, () => this.show('ammo')),
-      mb(icon('tent'), t('menu_camp'), pendingCamp() > 0 ? `+${fmt(pendingCamp())}` : '', () => this.show('camp')),
-      mb(icon('metal'), t('menu_settings'), '', () => this.show('settings')),
-      mb(icon('door'), t('menu_exit'), '', () => this.game.exitApp()),
+      mb('🏹', t('menu_training'), '∞', () => this.show('briefing', { mission: trainingMission() })),
+      mb('📐', t('menu_workshop'), `${S().lang === 'en' ? 'Nodes' : 'Узлы'}: ${countOwnedTech()}/${TECH_NODE_COUNT}`, () => this.show('workshop')),
+      mb('👥', t('menu_crew'), `${S().lang === 'en' ? 'On duty' : 'В строю'}: ${activeCrew().length}/${maxSlots()}`, () => this.show('crew')),
+      mb('💣', t('menu_ammo'), unlockedAmmo().length + '/' + CFG.ammoOrder.length, () => this.show('ammo')),
+      mb('🏕️', t('menu_camp'), pendingCamp() > 0 ? `+${fmt(pendingCamp())}` : '', () => this.show('camp')),
+      mb('⚙️', t('menu_settings'), '', () => this.show('settings')),
+      mb('🚪', t('menu_exit'), '', () => this.game.exitApp()),
     ])
   );
 
@@ -165,9 +165,8 @@ BUILDERS.contracts = function () {
     for (const m of ch.missions) {
       const kindShort = { DEMOLISH: 'СНОС', SNIPER: 'ТОЧН', SIEGE: 'ПРОЛОМ', SABOTAGE: 'ДИВЕРС', DEFEND: 'ОБОРОНА', ECONOMY: 'ЭКОНОМ', BOSS: 'БОСС' }[m.kind];
       const tile = el('button', {
-        class: 'mission-tile' + (m.unlocked ? '' : ' locked') + (m.done ? ' done' : '') + (m.isBoss ? ' boss' : '') + (m.id === nextId ? ' next' : ''),
-        title: m.title,
-        html: `<span class="k">${kindShort}</span><b>${m.index + 1}</b>${m.rank ? `<span class="rk rk-${m.rank}">${m.rank}</span>` : (m.unlocked ? '' : `<span class="lk">${icon('lock')}</span>`)}`,
+        class: 'mission-tile' + (m.unlocked ? '' : ' locked') + (m.done ? ' done' : '') + (m.isBoss ? ' boss' : ''),
+        html: `<span class="k">${kindShort}</span><b>${m.index + 1}</b>${m.rank ? `<span class="rk">${m.rank}</span>` : ''}`,
         onclick: () => { if (!m.unlocked) { Audio.uiError(); toast(t('mission_locked'), 'bad', 2200); return; } Audio.uiTap(); this.show('briefing', { mission: m }); },
       });
       grid.appendChild(tile);
@@ -876,19 +875,6 @@ BUILDERS.pause = function ({ onResume }) {
   );
   return this.screen('', [this.head(t('pz_title'), () => onResume()), body]);
 };
-
-/** animate a number from 0 to value with ease-out; optional suffix HTML and a done-callback */
-function countUp(node, value, ms, prefix = '', suffix = '', onDone = null) {
-  const t0 = performance.now();
-  const tick = (now) => {
-    const k = Math.min(1, (now - t0) / ms);
-    const e = 1 - Math.pow(1 - k, 3);
-    node.innerHTML = prefix + Math.round(value * e) + suffix;
-    if (k < 1) requestAnimationFrame(tick);
-    else if (onDone) onDone();
-  };
-  requestAnimationFrame(tick);
-}
 
 /** DOM confetti burst for victory screens */
 function spawnConfetti(root) {

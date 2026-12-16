@@ -1084,43 +1084,7 @@ class Game {
   rattleNow() { return this.rattleT > 0 ? this.rattle : 0; }
 
   _onEnemyEvent(name, data) {
-    if (name === 'unitKilled') {
-      const bounty = data.bounty || 3;
-      this.economy.addBounty(bounty);
-      const st = S().stats; st.soldiersKilled = (st.soldiersKilled || 0) + 1;
-      Save.markDirty();
-      this.vfx.floater(data.pos.clone().add(new THREE.Vector3(0, 1.5, 0)), `+${bounty} ${icon('coins')}`, 'good');
-      this.vfx.dustPuff(data.pos.clone().add(new THREE.Vector3(0, 0.8, 0)), 4, 0.5, 0x8a4a3a);
-      Audio.unitDie();
-      if (data.tag === 'crush' && !this._crushToasted) { this._crushToasted = true; toast(t('hint_crushed'), '', 2600); }
-      return;
-    }
-    if (name === 'rout') {
-      toast(t('hint_rout'), 'good', 3000);
-      this.hud.subtitle('📯 ' + t('hint_rout'));
-      Audio.routHorn();
-      return;
-    }
-    if (name === 'volleyImpact') {
-      const A = CFG.enemy.archer;
-      this.rattle = Math.min(A.debuffCap, (this.rattleT > 0 ? this.rattle : 0) + A.spreadDebuff);
-      this.rattleT = A.debuffSec;
-      this.vfx.floater(this.trebuchet.root.position.clone().add(new THREE.Vector3(0, 4.4, 0)), t('sub_volley'), 'bad');
-      this.vfx.dustPuff(data.pos.clone().add(new THREE.Vector3(0, 0.6, 0)), 3, 0.4, 0xb0a088);
-      this.vfx.addShake(0.05);
-      Audio.arrowThud();
-      this._cepDirty = true;
-      return;
-    }
-    if (name === 'engineDown') {
-      this.hud.subtitle('💥 ' + t('sub_engine_down'));
-      return;
-    }
-    if (name === 'commanderDown') {
-      this.hud.subtitle('📯 ' + t('sub_commander_down'));
-      return;
-    }
-    if (name === 'incoming') { toast(t('hud_incoming'), 'bad', 1400); this.hud.subtitle('⚠️ ' + t('hud_incoming')); this.world.setFlash(0x8a3a2c, 0.3); Audio.alarm(); vibrate([20, 40, 20]); }
+    if (name === 'incoming') { toast(t('hud_incoming'), 'bad', 1400); Audio.alarm(); vibrate([20, 40, 20]); }
     if (name === 'playerHit') {
       this._cepDirty = true;      // node damage changes spread -> refresh the area
       this.economy.nodeDamageTaken += data.dmg;
@@ -1851,53 +1815,8 @@ class Game {
       this.enemy._fireAtPlayer(0.9, 2);
     }, inBattle);
     row('Пересчитать разброс', () => { this._cepDirty = true; this._updatePrediction(); });
-    row('Небо: следующая тема', () => {
-      const keys = Object.keys(CFG.world.skies);
-      this._skyIdx = ((this._skyIdx === undefined ? keys.indexOf(this.world.skyThemeId || 'sunset') : this._skyIdx) + 1) % keys.length;
-      this.world.applySkyTheme(keys[this._skyIdx]);
-      toast('Небо: ' + keys[this._skyIdx], '', 1200);
-    });
-    row('Победа (results)', () => this.endMission(true), inBattle);
-    row('Провал (results)', () => this.endMission(false), inBattle);
-    row('Закрыть', () => p.classList.remove('on'));
-  }
-  enginesSafe() { return this.enemy && this.enemy.engines && this.enemy.engines.length > 0; }
-}
-
-// ===================================================================== boot ==
-const game = new Game();
-window.__GAME__ = game;
-window.__S__ = S;   // dev/QA hook: live save state
-window.__CFG__ = CFG; // dev/QA hook: live balance/config
-
-async function start() {
-  try {
-    await game.boot();
-  } catch (e) {
-    console.error(e);
-    const s = qs('#splash');
-    if (s) s.innerHTML = `<div class="lg" style="color:#ff9a86">Ошибка запуска</div><pre style="max-width:86vw;overflow:auto;font-size:11px;opacity:.8">${String(e && e.stack || e)}</pre>`;
-  }
-}
-
-// first user gesture unlocks audio (WebView requirement)
-const unlock = () => { Audio.resume(); window.removeEventListener('touchstart', unlock); window.removeEventListener('pointerdown', unlock); };
-window.addEventListener('touchstart', unlock, { passive: true });
-window.addEventListener('pointerdown', unlock);
-
-if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start);
-else start();
-se start();
-OMContentLoaded', start);
-else start();
-� тема', () => {
-      const keys = Object.keys(CFG.world.skies);
-      this._skyIdx = ((this._skyIdx === undefined ? keys.indexOf(this.world.skyThemeId || 'sunset') : this._skyIdx) + 1) % keys.length;
-      this.world.applySkyTheme(keys[this._skyIdx]);
-      toast('Небо: ' + keys[this._skyIdx], '', 1200);
-    });
-    row('Победа (results)', () => this.endMission(true), inBattle);
-    row('Провал (results)', () => this.endMission(false), inBattle);
+    row('Победа (results S)', () => this.endMission(true));
+    row('Провал (results D)', () => this.endMission(false));
     row('Закрыть', () => p.classList.remove('on'));
   }
   enginesSafe() { return this.enemy && this.enemy.engines && this.enemy.engines.length > 0; }
