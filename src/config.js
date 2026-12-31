@@ -3,6 +3,13 @@
 //  Master Prompt §8.3: no magic numbers in logic. Everything tuned here.
 // ============================================================================
 
+import { icon } from './ui/icons.js';
+
+// ============================================================================
+//  CATAPULT SIEGE — CONFIG (single source of truth for ALL numbers)
+//  Master Prompt §8.3: no magic numbers in logic. Everything tuned here.
+// ============================================================================
+
 export const CFG = {
   VERSION: '1.5.0',
   SAVE_KEY: 'catapult_siege_save',
@@ -71,7 +78,7 @@ export const CFG = {
     elevationMax: 85,
     azimuthMin: -32,
     azimuthMax: 32,
-    baseSpreadDeg: 0.55,     // gaussian sigma of launch cone, perfect condition
+    baseSpreadDeg: 0.50,     // gaussian sigma of launch cone, perfect condition
     spreadFromWear: 2.4,     // extra sigma at 100% wear
     spreadFromWindUnc: 0.35, // extra sigma per m/s of wind
     predictPoints: 26,
